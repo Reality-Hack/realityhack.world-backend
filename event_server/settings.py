@@ -12,12 +12,12 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 
 import os
 import sys
-from datetime import timedelta
 from distutils.util import strtobool
 from pathlib import Path
-
-import django
+import dotenv
 from environ import Env
+import pycountry
+dotenv.load_dotenv()
 env = Env()
 env.read_env()
 
@@ -29,21 +29,18 @@ DEPLOYED = env('DEPLOYED', default=False)
 
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:3000",
-    env("FRONTEND_DOMAIN", default="http://127.0.0.1:3000"), 
-    env("KEYCLOAK_DOMAIN", default="http://127.0.0.1:3000")
+    env("FRONTEND_DOMAIN", default="http://127.0.0.1:3000"),
+    env("KEYCLOAK_DOMAIN", default="http://127.0.0.1:8080")
 ]
 
 CSRF_TRUSTED_ORIGINS = [
-    "http://localhost:3000",
-   env("BACKEND_DOMAIN", default="http://127.0.0.1:8000")# For /admin pages
+    env("FRONTEND_DOMAIN", default="http://127.0.0.1:3000"),
+    env("KEYCLOAK_DOMAIN", default="http://127.0.0.1:8080")
 ]
 
 CORS_ALLOW_CREDENTIALS = True
 
-CORS_ALLOW_ALL_ORIGINS = False
-if DEBUG:
-    CORS_ALLOW_ALL_ORIGINS = True
-    
+
 CORS_ALLOW_METHODS = [
     'DELETE',
     'GET',
@@ -117,6 +114,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'simple_history.middleware.HistoryRequestMiddleware',
+    'infrastructure.middleware.EventDetectionMiddleware',
 ]
 
 LOCAL_DECODE = True
@@ -216,7 +214,7 @@ REST_FRAMEWORK = {
 if not DEBUG:
     REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] = ['rest_framework.renderers.JSONRenderer']
 
-ASGI_APPLICATION = "infrastructure.routing.application"
+# ASGI_APPLICATION = "infrastructure.routing.application"
 
 if strtobool(os.getenv("DEPLOYED", "False")):
     CHANNEL_LAYERS = {
@@ -240,23 +238,28 @@ ASGI_APPLICATION = "event_server.asgi.application"
 
 STATIC_ROOT = os.path.join(BASE_DIR, 'static')
 
+STORAGES = {
+    "staticfiles": {
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+    },
+}
+
 if env("CLOUDFLARE_API_TOKEN", default="") != "":
-    STORAGES = {
-        "default": {
-            "BACKEND": "storages.backends.s3.S3Storage",
-            "OPTIONS": {
-                "access_key": env("CLOUDFLARE_ACCESS_KEY", default=""),
-                "secret_key": env("CLOUDFLARE_SECRET_KEY", default=""),
-                "endpoint_url": env("CLOUDFLARE_S3_ENDPOINT", default=""),
-                "bucket_name": env("CLOUDFLARE_BUCKET_NAME", default=""),
-                "region_name": "auto",
-                "use_ssl": True,
-                "signature_version": "s3v4",
-            }
-        },
-        "staticfiles": {
-            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
-        },
+    STORAGES["default"] = {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "access_key": env("CLOUDFLARE_ACCESS_KEY", default=""),
+            "secret_key": env("CLOUDFLARE_SECRET_KEY", default=""),
+            "endpoint_url": env("CLOUDFLARE_S3_ENDPOINT", default=""),
+            "bucket_name": env("CLOUDFLARE_BUCKET_NAME", default=""),
+            "region_name": "auto",
+            "use_ssl": True,
+            "signature_version": "s3v4",
+        }
+    }
+else:
+    STORAGES["default"] = {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
     }
 
 PHONENUMBER_DEFAULT_REGION = 'US'
@@ -265,6 +268,36 @@ SPECTACULAR_SETTINGS = {
     'REDOC_DIST': 'SIDECAR',
     'SWAGGER_UI_DIST': 'SIDECAR',
     'SWAGGER_UI_FAVICON_HREF': 'SIDECAR',
+    # Key settings for client generation
+    'COMPONENT_SPLIT_REQUEST': True,  # Most important for Orval compatibility
+    'COMPONENT_NO_READ_ONLY_REQUIRED': True,  # Helps with required field issues
+    # Prevents enum issues in client generation
+    'ENUM_ADD_EXPLICIT_BLANK_NULL_CHOICE': False,
+    # Fix enum naming conflicts - map from desired name to actual enum class
+    'ENUM_NAME_OVERRIDES': {
+        # Use clean names as keys, enum classes as values
+        'ParticipationClassEnum': 'infrastructure.models.ParticipationClass',
+        'ApplicationStatusEnum': 'infrastructure.models.Application.Status',
+        'MentorHelpRequestStatusEnum': 'infrastructure.models.MentorRequestStatus',
+        'HardwareRequestStatusEnum': 'infrastructure.models.HardwareRequestStatus',
+        'DestinyHardwareEnum': 'infrastructure.models.DestinyHardware',
+        'TrackEnum': 'infrastructure.models.Track',
+        'SpecialInterestTrackEnum': [('Y', 'Yes'), ('N', 'No')],  # inline choices
+        'ThemeInterestTrackEnum':
+            'infrastructure.models.Application.ThemeInterestTrackChoice',
+        'RecommendedForEnum': 'infrastructure.models.ParticipationRole',
+        'AgeGroupEnum': 'infrastructure.models.Application.AgeGroup',
+        'GenderIdentityEnum': 'infrastructure.models.Application.GenderIdentities',
+        'RaceEthnicGroupEnum': 'infrastructure.models.Application.RaceEthnicGroups',
+        'PreviousParticipationEnum':
+            'infrastructure.models.Application.PreviousParticipation',
+        'HeardAboutUsEnum': 'infrastructure.models.Application.HeardAboutUs',
+        'DigitalDesignerSkillsEnum':
+            'infrastructure.models.Application.DigitalDesignerProficientSkills',
+        'HardwareHackDetailEnum':
+            'infrastructure.models.Application.HardwareHackDetail',
+        'CountryEnum': [(x.alpha_2, x.name) for x in pycountry.countries],
+    },
 }
 CSP_DEFAULT_SRC = ("'self'", "'unsafe-inline'")
 CSP_IMG_SRC = ("'self'", "data:")
@@ -294,7 +327,7 @@ if "test" not in sys.argv and "setup_test_data" not in sys.argv:
     EMAIL_USE_SSL = os.getenv("EMAIL_USE_SSL", "")
 
 KEYCLOAK_EXEMPT_URIS = [
-    'schema/swagger', 'schema/redoc', 'schema/spectacular',
+    'schema/swagger', 'schema/redoc', 'schema/spectacular', 'applicationquestions/',
     'applications/', 'uploaded_files/', 'attendees/', 'rsvps/', 'discord/'
 ]
 KEYCLOAK_CONFIG = {
@@ -319,6 +352,10 @@ if "test" not in sys.argv:
                 'encoding': 'utf-8',
                 'formatter': 'verbose'
             },
+            'console': {
+                'class': 'logging.StreamHandler',
+                'formatter': 'verbose',
+            },
         },
         'formatters': {
             'verbose': {
@@ -327,10 +364,10 @@ if "test" not in sys.argv:
         },
         'loggers': {
             'django.request': {
-                'handlers': ['file'],
-                'level': 'DEBUG',
+                'handlers': ['file', 'console'],
+                'level': 'INFO',
                 'propagate': True,
-            },
+            }
         },
     }
 
@@ -338,16 +375,5 @@ ACCOUNT_USERNAME_REQUIRED = False
 PHONENUMBER_DB_FORMAT = "RFC3966"
 PHONENUMBER_DEFAULT_FORMAT = "RFC3966"
 
-# might not be needed - this was when debugging keycloak on Fly
-if strtobool(os.getenv("FLY_DEPLOYED", "False")):
-    print("FLY_DEPLOYED is True")
-    USE_X_FORWARDED_HOST = True
-    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
-
-if strtobool(os.getenv("DEPLOYED", "False")):
-    CACHES = {
-        "default": {
-            "BACKEND": "django.core.cache.backends.redis.RedisCache",
-            "LOCATION": os.getenv("REDIS_URL", "redis://127.0.0.1:6379"),
-        }
-    }
+USE_X_FORWARDED_HOST = True
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
