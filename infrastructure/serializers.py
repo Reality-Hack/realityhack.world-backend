@@ -1251,3 +1251,50 @@ class QueueRsvpEmailsSerializer(serializers.Serializer):
         allow_empty=False,
     )
     resend = serializers.BooleanField(default=False)
+
+
+class GavelSyncLogSerializer(serializers.ModelSerializer):
+    triggered_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = models.GavelSyncLog
+        fields = [
+            "id", "event", "action", "status", "triggered_by", "triggered_by_name",
+            "project_count", "judge_count", "response", "error", "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_triggered_by_name(self, obj) -> str | None:
+        if obj.triggered_by is None:
+            return None
+        return f"{obj.triggered_by.first_name} {obj.triggered_by.last_name}".strip()
+
+
+class GavelProjectSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField()
+    location = serializers.CharField()
+    zone = serializers.CharField(allow_blank=True)
+    description = serializers.CharField()
+    link = serializers.CharField(allow_blank=True)
+    tags = serializers.ListField(child=serializers.CharField())
+
+
+class GavelJudgeSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField()
+    email = serializers.EmailField()
+    description = serializers.CharField(allow_blank=True)
+
+
+class GavelSkippedProjectSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField()
+    reason = serializers.CharField()
+
+
+class GavelSyncPreviewSerializer(serializers.Serializer):
+    projects = GavelProjectSerializer(many=True)
+    judges = GavelJudgeSerializer(many=True)
+    skipped_projects = GavelSkippedProjectSerializer(many=True)
+    last_sync = GavelSyncLogSerializer(allow_null=True)

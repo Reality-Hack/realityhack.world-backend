@@ -34,6 +34,11 @@ ALLOW_LOCALHOST = env.bool("ALLOW_LOCALHOST", default=False)
 
 REDIS_URL = env("REDIS_URL", default=None)
 
+# Gavel judging app; RH.world pushes projects and judges to it
+GAVEL_URL = env("GAVEL_URL", default="")
+GAVEL_SYNC_TOKEN = env("GAVEL_SYNC_TOKEN", default="")
+GAVEL_SYNC_TIMEOUT = env.int("GAVEL_SYNC_TIMEOUT", default=30)
+
 CORS_ALLOWED_ORIGINS = [
     FRONTEND_DOMAIN,
     KEYCLOAK_DOMAIN

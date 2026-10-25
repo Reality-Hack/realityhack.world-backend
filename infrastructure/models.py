@@ -1778,6 +1778,41 @@ class DestinyTeamAttendeeVibe(models.Model):
         return f"Destiny Team: {self.destiny_team}, Attendee: {self.attendee}, Vibe: {self.vibe}"
 
 
+class GavelSyncLog(models.Model):
+    """Audit record of each push to (or clear of) the Gavel judging app."""
+
+    class Action(models.TextChoices):
+        SYNC = 'S', _('Sync')
+        CLEAR = 'C', _('Clear')
+
+    class Status(models.TextChoices):
+        SUCCESS = 'S', _('Success')
+        FAILED = 'F', _('Failed')
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    event = models.ForeignKey(Event, on_delete=models.CASCADE, related_name='%(class)s_set')
+    action = models.CharField(max_length=1, choices=Action.choices)
+    status = models.CharField(max_length=1, choices=Status.choices)
+    triggered_by = models.ForeignKey(
+        Attendee, on_delete=models.SET_NULL, null=True, blank=True
+    )
+    project_count = models.PositiveIntegerField(default=0)
+    judge_count = models.PositiveIntegerField(default=0)
+    response = models.JSONField(
+        null=True, blank=True, help_text="Body returned by Gavel, e.g. created/updated counts"
+    )
+    error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = EventScopedManager()
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"{self.event}: {self.get_action_display()} {self.get_status_display()}"
+
+
 post_delete.connect(
     UploadedFile.post_delete, sender=UploadedFile, dispatch_uid="file_entry_deleted"
 )

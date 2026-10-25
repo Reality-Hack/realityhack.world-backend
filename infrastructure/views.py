@@ -18,6 +18,7 @@ from infrastructure.keycloak import KeycloakRoles
 from infrastructure.mixins import LoggingMixin, EventScopedLoggingViewSet
 from infrastructure.event_context import get_active_event
 from infrastructure.services.email_queue import send_rsvp_email
+from infrastructure.services import gavel_sync
 from infrastructure.models import (Application,
                                    Attendee, AttendeePreference,
                                    DestinyTeam, DestinyTeamAttendeeVibe,
@@ -29,8 +30,10 @@ from infrastructure.models import (Application,
                                    Workshop, SponsorEventEngagement,
                                    WorkshopAttendee, EventRsvp, Sponsor, Event,
                                    ConfigurableQuestion, ConfigurableQuestionChoice,
-                                   ApplicationQuestionResponse)
+                                   ApplicationQuestionResponse, GavelSyncLog)
 from infrastructure.serializers import (ApplicationSerializer,
+                                        GavelSyncLogSerializer,
+                                        GavelSyncPreviewSerializer,
                                         ApplicationDetailSerializer,
                                         ApplicationQuestionSerializer,
                                         ApplicationQuestionChoiceSerializer,
@@ -1510,3 +1513,81 @@ class SponsorEventEngagementViewSet(EventScopedLoggingViewSet):
         if not request.data.get('event'):
             request.data['event'] = str(self.get_event().id)
         return super().create(request, *args, **kwargs)
+
+
+def _requesting_attendee(request):
+    try:
+        return attendee_from_userinfo(request)
+    except (AttributeError, Http404):
+        return None
+
+
+def _gavel_sync_response(log):
+    data = GavelSyncLogSerializer(log).data
+    if log.status == GavelSyncLog.Status.FAILED:
+        return Response(data, status=status.HTTP_502_BAD_GATEWAY)
+    return Response(data)
+
+
+@extend_schema(
+    methods=['GET'],
+    responses={200: GavelSyncPreviewSerializer},
+    description="Preview the projects and judges that would be pushed to Gavel",
+)
+@api_view(['GET'])
+@keycloak_roles([KeycloakRoles.ADMIN])
+def gavel_sync_preview(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    payload = gavel_sync.build_payload(event)
+    serializer = GavelSyncPreviewSerializer({
+        "projects": payload.projects,
+        "judges": payload.judges,
+        "skipped_projects": payload.skipped_projects,
+        "last_sync": GavelSyncLog.objects.for_event(event).filter(
+            action=GavelSyncLog.Action.SYNC
+        ).first(),
+    })
+    return Response(serializer.data)
+
+
+@extend_schema(
+    methods=['POST'],
+    request=None,
+    responses={200: GavelSyncLogSerializer, 502: GavelSyncLogSerializer},
+    description="Push the event's projects and judges to Gavel",
+)
+@api_view(['POST'])
+@keycloak_roles([KeycloakRoles.ADMIN])
+def gavel_sync_run(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    return _gavel_sync_response(
+        gavel_sync.sync_event(event, triggered_by=_requesting_attendee(request))
+    )
+
+
+@extend_schema(
+    methods=['POST'],
+    request=None,
+    responses={200: GavelSyncLogSerializer, 502: GavelSyncLogSerializer},
+    description="Clear the event's synced data from Gavel",
+)
+@api_view(['POST'])
+@keycloak_roles([KeycloakRoles.ADMIN])
+def gavel_sync_clear(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    return _gavel_sync_response(
+        gavel_sync.clear_event(event, triggered_by=_requesting_attendee(request))
+    )
+
+
+@extend_schema(
+    methods=['GET'],
+    responses={200: GavelSyncLogSerializer(many=True)},
+    description="History of Gavel syncs and clears for an event",
+)
+@api_view(['GET'])
+@keycloak_roles([KeycloakRoles.ADMIN])
+def gavel_sync_history(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    logs = GavelSyncLog.objects.for_event(event).select_related('triggered_by')
+    return Response(GavelSyncLogSerializer(logs, many=True).data)
