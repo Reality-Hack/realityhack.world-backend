@@ -1782,26 +1782,25 @@ class GavelSyncLog(models.Model):
     """Audit record of each push to (or clear of) the Gavel judging app."""
 
     class Action(models.TextChoices):
-        SYNC = 'S', _('Sync')
-        CLEAR = 'C', _('Clear')
+        SYNC = 'sync', _('Sync')
+        CLEAR = 'clear', _('Clear')
 
     class Status(models.TextChoices):
-        SUCCESS = 'S', _('Success')
-        FAILED = 'F', _('Failed')
+        SUCCESS = 'success', _('Success')
+        ERROR = 'error', _('Error')
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     event = models.ForeignKey(Event, on_delete=models.CASCADE, related_name='%(class)s_set')
-    action = models.CharField(max_length=1, choices=Action.choices)
-    status = models.CharField(max_length=1, choices=Status.choices)
+    action = models.CharField(max_length=5, choices=Action.choices)
+    status = models.CharField(max_length=7, choices=Status.choices)
     triggered_by = models.ForeignKey(
         Attendee, on_delete=models.SET_NULL, null=True, blank=True
     )
-    project_count = models.PositiveIntegerField(default=0)
-    judge_count = models.PositiveIntegerField(default=0)
-    response = models.JSONField(
-        null=True, blank=True, help_text="Body returned by Gavel, e.g. created/updated counts"
+    result = models.JSONField(
+        null=True, blank=True,
+        help_text="Body returned by Gavel, e.g. created/updated/deactivated counts"
     )
-    error = models.TextField(blank=True, default="")
+    error = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     objects = EventScopedManager()

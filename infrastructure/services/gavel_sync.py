@@ -1,37 +1,47 @@
 """
 Push an event's projects and judges to the Gavel judging app.
 
-Gavel upserts by (event external_id, record external_id), so a sync can be
-re-run any number of times without creating duplicates. RH.world IDs (UUIDs)
-are used as the external IDs on the Gavel side.
+Gavel scopes everything by event, using the RH.world event ID as the Gavel
+event's external_id, and upserts projects and judges by their RH.world IDs.
+A sync can therefore be re-run any number of times without creating
+duplicates. Projects or judges that drop out of RH.world are disabled in
+Gavel (not deleted, so votes stay valid), and records an admin has edited by
+hand in Gavel are locked and left alone by syncs.
 
-Payload sent to POST {GAVEL_URL}/api/sync/<event_id>:
+Gavel endpoints used (bearer token = Gavel's SYNC_API_TOKEN):
+
+    GET  {GAVEL_URL}/api/events/<event_id>        current counts; 404 if never synced
+    POST {GAVEL_URL}/api/events/<event_id>/sync   body below
+    POST {GAVEL_URL}/api/events/<event_id>/clear
+
+Sync body:
 
     {
-        "event": {"external_id": "<event uuid>", "name": "..."},
+        "name": "<event name>",
         "projects": [
             {"external_id": "<project uuid>", "name": "...", "location": "...",
-             "zone": "...", "description": "...", "link": "...", "tags": [...]}
+             "description": "..."}
         ],
         "judges": [
             {"external_id": "<attendee uuid>", "name": "...", "email": "...",
              "description": "..."}
-        ]
+        ],
+        "dry_run": false,
+        "send_invites": false
     }
+
+Gavel's responses are passed through to the frontend unchanged.
 """
 import logging
 from dataclasses import dataclass, field
 
 import requests
 from django.conf import settings
-from django.db.models import Prefetch
 
 from infrastructure.models import (
     Attendee,
     Event,
-    EventDestinyHardware,
     EventRsvp,
-    EventTrack,
     GavelSyncLog,
     ParticipationClass,
     Project,
@@ -42,7 +52,9 @@ logger = logging.getLogger(__name__)
 
 
 class GavelSyncError(Exception):
-    pass
+    def __init__(self, message, status_code=502):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @dataclass
@@ -50,12 +62,12 @@ class GavelPayload:
     event: Event
     projects: list[dict] = field(default_factory=list)
     judges: list[dict] = field(default_factory=list)
-    # Projects left out of the sync, with the reason, for the admin preview
+    # Projects left out of the sync, with the reason
     skipped_projects: list[dict] = field(default_factory=list)
 
     def to_json(self) -> dict:
         return {
-            "event": {"external_id": str(self.event.id), "name": self.event.name},
+            "name": self.event.name,
             "projects": self.projects,
             "judges": self.judges,
         }
@@ -72,28 +84,14 @@ def project_location(table) -> str:
     return f"{location.get_room_display()}, Table {table.number}"
 
 
-def project_tags(team) -> list[str]:
-    tags = [track.code for track in team.event_tracks.all()]
-    tags += [hardware.code for hardware in team.event_destiny_hardware.all()]
-    if team.hardware_hack:
-        tags.append("HardwareHack")
-    if team.startup_hack:
-        tags.append("StartupHack")
-    return tags
-
-
 def project_to_gavel(project: Project) -> dict:
     team = project.team
-    table = team.table
     return {
         "external_id": str(project.id),
-        "name": project.name,
-        "location": project_location(table),
-        "zone": table.location.get_building_display() if table.location else "",
+        "name": project.name or team.name,
+        "location": project_location(team.table),
         # The user-submitted description is deliberately left out
         "description": f"By {team.name}",
-        "link": team.devpost_url or project.submission_location or "",
-        "tags": project_tags(team),
     }
 
 
@@ -101,7 +99,7 @@ def judge_to_gavel(rsvp: EventRsvp) -> dict:
     attendee: Attendee = rsvp.attendee
     return {
         "external_id": str(attendee.id),
-        "name": f"{attendee.first_name} {attendee.last_name}".strip(),
+        "name": f"{attendee.first_name} {attendee.last_name}".strip() or attendee.email,
         "email": attendee.email,
         "description": rsvp.sponsor_company.name if rsvp.sponsor_company else "",
     }
@@ -113,13 +111,6 @@ def build_payload(event: Event) -> GavelPayload:
     projects = (
         Project.objects.for_event(event)
         .select_related("team__table__location")
-        .prefetch_related(
-            Prefetch("team__event_tracks", EventTrack.objects.for_event(event)),
-            Prefetch(
-                "team__event_destiny_hardware",
-                EventDestinyHardware.objects.for_event(event),
-            ),
-        )
         .order_by("name")
     )
     for project in projects:
@@ -139,7 +130,7 @@ def build_payload(event: Event) -> GavelPayload:
 
     judges = (
         EventRsvp.objects.for_event(event)
-        .filter(participation_class=ParticipationClass.JUDGE, attendee__isnull=False)
+        .filter(participation_class=ParticipationClass.JUDGE)
         .exclude(status=EventRsvp.Status.CANCELED)
         .select_related("attendee", "sponsor_company")
         .order_by("attendee__last_name", "attendee__first_name")
@@ -149,54 +140,87 @@ def build_payload(event: Event) -> GavelPayload:
     return payload
 
 
-def _post_to_gavel(path: str, json: dict | None = None) -> dict:
+def _gavel_request(method: str, path: str, json: dict | None = None) -> requests.Response:
     if not settings.GAVEL_URL or not settings.GAVEL_SYNC_TOKEN:
-        raise GavelSyncError("GAVEL_URL and GAVEL_SYNC_TOKEN must be configured")
-    response = requests.post(
-        f"{settings.GAVEL_URL.rstrip('/')}{path}",
-        json=json,
-        headers={"Authorization": f"Bearer {settings.GAVEL_SYNC_TOKEN}"},
-        timeout=settings.GAVEL_SYNC_TIMEOUT,
-    )
-    if not response.ok:
         raise GavelSyncError(
-            f"Gavel returned {response.status_code}: {response.text[:500]}"
+            "Gavel sync isn't configured (GAVEL_URL and GAVEL_SYNC_TOKEN)", status_code=503
         )
     try:
-        return response.json()
-    except ValueError:
-        return {}
+        return requests.request(
+            method,
+            f"{settings.GAVEL_URL.rstrip('/')}{path}",
+            json=json,
+            headers={"Authorization": f"Bearer {settings.GAVEL_SYNC_TOKEN}"},
+            timeout=settings.GAVEL_SYNC_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        raise GavelSyncError(f"Couldn't reach Gavel: {e}")
 
 
-def _run(event, action, triggered_by, path, payload=None) -> GavelSyncLog:
-    log = GavelSyncLog(
-        event=event,
-        action=action,
-        triggered_by=triggered_by,
-        project_count=len(payload.projects) if payload else 0,
-        judge_count=len(payload.judges) if payload else 0,
-    )
+def _gavel_json(response: requests.Response) -> dict:
     try:
-        log.response = _post_to_gavel(path, payload.to_json() if payload else None)
-        log.status = GavelSyncLog.Status.SUCCESS
-    except (GavelSyncError, requests.RequestException) as e:
-        logger.exception("Gavel %s failed for event %s", log.get_action_display(), event.id)
-        log.status = GavelSyncLog.Status.FAILED
-        log.error = str(e)
-    log.save()
-    return log
+        body = response.json()
+    except ValueError:
+        body = None
+    if not response.ok:
+        message = body.get("error") if isinstance(body, dict) else None
+        raise GavelSyncError(
+            f"Gavel returned {response.status_code}: {message or response.text[:500]}"
+        )
+    if not isinstance(body, dict):
+        raise GavelSyncError("Gavel returned a response that isn't a JSON object")
+    return body
 
 
-def sync_event(event: Event, triggered_by: Attendee | None = None) -> GavelSyncLog:
-    """Push all of the event's judgeable projects and judges to Gavel."""
-    payload = build_payload(event)
-    return _run(
-        event, GavelSyncLog.Action.SYNC, triggered_by, f"/api/sync/{event.id}", payload
+def _logged(event, action, triggered_by, call) -> dict:
+    try:
+        result = call()
+    except GavelSyncError as e:
+        logger.warning("Gavel %s failed for event %s: %s", action, event.id, e)
+        GavelSyncLog.objects.create(
+            event=event, action=action, triggered_by=triggered_by,
+            status=GavelSyncLog.Status.ERROR, error=str(e),
+        )
+        raise
+    GavelSyncLog.objects.create(
+        event=event, action=action, triggered_by=triggered_by,
+        status=GavelSyncLog.Status.SUCCESS, result=result,
     )
+    return result
 
 
-def clear_event(event: Event, triggered_by: Attendee | None = None) -> GavelSyncLog:
-    """Ask Gavel to remove the event's synced data (Gavel keeps anything voted on)."""
-    return _run(
-        event, GavelSyncLog.Action.CLEAR, triggered_by, f"/api/sync/{event.id}/clear"
-    )
+def get_event_summary(event: Event) -> dict | None:
+    """What Gavel currently holds for the event, or None if it's never been synced."""
+    response = _gavel_request("GET", f"/api/events/{event.id}")
+    if response.status_code == 404:
+        return None
+    return _gavel_json(response)
+
+
+def sync_event(
+    event: Event,
+    triggered_by: Attendee | None = None,
+    dry_run: bool = False,
+    send_invites: bool = False,
+) -> dict:
+    """
+    Push all of the event's judgeable projects and judges to Gavel. With
+    dry_run, Gavel reports what would change without saving anything; dry
+    runs aren't logged.
+    """
+    body = dict(build_payload(event).to_json(), dry_run=dry_run, send_invites=send_invites)
+
+    def call():
+        return _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/sync", body))
+
+    if dry_run:
+        return call()
+    return _logged(event, GavelSyncLog.Action.SYNC, triggered_by, call)
+
+
+def clear_event(event: Event, triggered_by: Attendee | None = None) -> dict:
+    """Remove the event's projects and judges from Gavel (it disables anything voted on)."""
+    def call():
+        return _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/clear"))
+
+    return _logged(event, GavelSyncLog.Action.CLEAR, triggered_by, call)

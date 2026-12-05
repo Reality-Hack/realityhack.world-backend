@@ -1303,3 +1303,29 @@ class QueueRsvpEmailsSerializer(serializers.Serializer):
         allow_empty=False,
     )
     resend = serializers.BooleanField(default=False)
+
+
+class GavelSyncLogSerializer(serializers.ModelSerializer):
+    triggered_by = serializers.SerializerMethodField()
+
+    class Meta:
+        model = models.GavelSyncLog
+        fields = ["id", "created_at", "triggered_by", "action", "status", "error", "result"]
+        read_only_fields = fields
+
+    def get_triggered_by(self, obj) -> str | None:
+        attendee = obj.triggered_by
+        if attendee is None:
+            return None
+        return f"{attendee.first_name} {attendee.last_name}".strip() or attendee.email
+
+
+class GavelSyncRequestSerializer(serializers.Serializer):
+    dry_run = serializers.BooleanField(default=False)
+    send_invites = serializers.BooleanField(default=False)
+
+
+class GavelSyncStatusSerializer(serializers.Serializer):
+    # Gavel's event summary, passed through; null if the event has never been synced
+    gavel = serializers.JSONField(allow_null=True)
+    history = GavelSyncLogSerializer(many=True)
