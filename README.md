@@ -16,22 +16,25 @@ Modify the contents of the `.env` file to match KeyCloak configuration informati
 
 #### Basic setup
 
+Dependencies are managed with [uv](https://docs.astral.sh/uv/) (see `AGENTS.md`).
+
 ```shell
-sudo apt-get install libpq-dev
-pip install -r requirements.txt
-./manage.py migrate
+uv venv
+uv pip install -r requirements.txt
+uv run python manage.py migrate
 ```
 
-#### With poetry
+#### Run supporting services (Postgres, Keycloak, Redis)
+
 ```shell
-POETRY_DOTENV_LOCATION=.env.local poetry shell
-poetry install
-./manage.py migrate
+docker compose up
 ```
 
-#### Run local docker against local django
-`docker compose -f docker-compose.dev.yml up`
+To destroy the volumes:
 
+```shell
+docker compose down -v
+```
 
 #### Create fake test data
 
@@ -69,53 +72,19 @@ coverage html
 ./runserver
 ```
 
-### Cloud
+## Deployment (Fly.io)
 
+The backend runs on Fly.io, built from `Dockerfile.fly`:
 
-#### Setup
+- `fly.toml`: dev app (`realityhack-world-backend`)
+- `fly.production.toml`: production app (`realityhack-world-backend-production`)
 
-If `docker` is not installed, run:
-
-```shell
-snap install docker
-```
-
-This server and database are deployed using Google Cloud. The guide to deploying with AppEngine was followed from here:
- 
-<https://marketplace.digitalocean.com/apps/django#getting-started>
-
-#### Run Server
+Each app runs two processes: `app` (daphne serving the ASGI app on port 8000) and
+`worker` (Huey). Migrations run automatically as the release command. Fly's proxy
+terminates TLS, and `[[statics]]` serves `/static/` from the `collectstatic` output,
+so no reverse proxy (nginx) is needed.
 
 ```shell
-./rundeploy
-```
-
-## Containerization
-
-### Local Image
-
-#### Build the Image (Required)
-
-```shell
-./build-image.sh
-```
-
-#### Run the Image (Optional)
-
-```shell
-./run-container.sh
-```
-
-### Docker Compose
-
-#### Run
-
-```shell
-docker compose up
-```
-
-#### Destroy Volume (Optional)
-
-```shell
-docker compose down -v
+fly deploy                                # dev
+fly deploy -c fly.production.toml         # production
 ```
