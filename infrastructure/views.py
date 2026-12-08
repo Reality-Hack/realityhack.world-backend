@@ -2,7 +2,7 @@ from django.contrib.auth.models import Group
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError
-from django.http import Http404
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page, never_cache
@@ -18,6 +18,7 @@ from infrastructure.keycloak import KeycloakRoles
 from infrastructure.mixins import LoggingMixin, EventScopedLoggingViewSet
 from infrastructure.event_context import get_active_event
 from infrastructure.services.email_queue import send_rsvp_email
+from infrastructure.services import application_stats
 from infrastructure.models import (Application,
                                    Attendee, AttendeePreference,
                                    DestinyTeam, DestinyTeamAttendeeVibe,
@@ -29,8 +30,9 @@ from infrastructure.models import (Application,
                                    Workshop, SponsorEventEngagement,
                                    WorkshopAttendee, EventRsvp, Sponsor, Event,
                                    ConfigurableQuestion, ConfigurableQuestionChoice,
-                                   ApplicationQuestionResponse)
+                                   ApplicationQuestionResponse, ParticipationClass)
 from infrastructure.serializers import (ApplicationSerializer,
+                                        ApplicationWeeklyStatsSerializer,
                                         ApplicationDetailSerializer,
                                         ApplicationQuestionSerializer,
                                         ApplicationQuestionChoiceSerializer,
@@ -1501,3 +1503,106 @@ class SponsorEventEngagementViewSet(EventScopedLoggingViewSet):
         if not request.data.get('event'):
             request.data['event'] = str(self.get_event().id)
         return super().create(request, *args, **kwargs)
+
+
+# Not wrapped in LoggingMixin: it is read-only and its responses (JSON or CSV)
+# are large aggregates that add nothing useful to the request log.
+class ApplicationWeeklyStatsView(APIView):
+    """
+    Week-by-week application counts for a focus event compared against other
+    events, with running totals and the comparison average.
+    """
+    permission_classes = [permissions.AllowAny]
+    keycloak_roles = {
+        'GET': [KeycloakRoles.ORGANIZER, KeycloakRoles.ADMIN],
+    }
+
+    @staticmethod
+    def _list_param(request, name):
+        values = []
+        for raw in request.query_params.getlist(name):
+            values.extend(v.strip() for v in raw.split(',') if v.strip())
+        return values
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter('event', OpenApiTypes.UUID, required=True,
+                             description='Focus event.'),
+            OpenApiParameter('compare', OpenApiTypes.UUID, many=True,
+                             description='Events to compare against (repeat or comma-separate).'),
+            OpenApiParameter('mode', OpenApiTypes.STR, enum=list(application_stats.MODES),
+                             description='calendar: align by ISO week number. '
+                                         'relative: align by weeks since applications opened.'),
+            OpenApiParameter('participation_class', OpenApiTypes.STR, many=True,
+                             enum=list(ParticipationClass.values),
+                             description='Only count these participation classes.'),
+            OpenApiParameter('group_by', OpenApiTypes.STR,
+                             enum=list(application_stats.GROUP_BY_CHOICES),
+                             description='Break counts down by participation class.'),
+            OpenApiParameter('exclude_weeks', OpenApiTypes.STR, many=True,
+                             description='Row keys to drop from running totals and averages.'),
+            OpenApiParameter('export', OpenApiTypes.STR, enum=['csv'],
+                             description='Return a CSV file instead of JSON.'),
+        ],
+        responses={200: ApplicationWeeklyStatsSerializer},
+    )
+    def get(self, request):
+        params = request.query_params
+        errors = {}
+
+        focus = None
+        event_id = params.get('event')
+        if not event_id:
+            errors['event'] = 'This parameter is required.'
+        else:
+            try:
+                focus = Event.objects.get(pk=event_id)
+            except (Event.DoesNotExist, ValidationError, ValueError):
+                errors['event'] = 'Unknown event.'
+
+        compare_ids = list(dict.fromkeys(self._list_param(request, 'compare')))
+        try:
+            comparisons = list(Event.objects.filter(pk__in=compare_ids))
+        except (ValidationError, ValueError):
+            comparisons = []
+        if len(comparisons) != len(compare_ids):
+            errors['compare'] = 'One or more comparison events were not found.'
+        order = {str(pk): i for i, pk in enumerate(compare_ids)}
+        comparisons.sort(key=lambda e: order.get(str(e.pk), 0))
+
+        mode = params.get('mode', application_stats.MODE_RELATIVE)
+        if mode not in application_stats.MODES:
+            errors['mode'] = f'Must be one of {list(application_stats.MODES)}.'
+
+        group_by = params.get('group_by', application_stats.GROUP_BY_NONE)
+        if group_by not in application_stats.GROUP_BY_CHOICES:
+            errors['group_by'] = f'Must be one of {list(application_stats.GROUP_BY_CHOICES)}.'
+
+        classes = self._list_param(request, 'participation_class')
+        invalid = [c for c in classes if c not in ParticipationClass.values]
+        if invalid:
+            errors['participation_class'] = f'Invalid values: {invalid}.'
+
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
+        stats = application_stats.build_weekly_stats(
+            focus,
+            comparisons,
+            mode=mode,
+            participation_classes=classes,
+            group_by=group_by,
+            exclude_weeks=self._list_param(request, 'exclude_weeks'),
+        )
+
+        if params.get('export') == 'csv':
+            response = HttpResponse(
+                application_stats.weekly_stats_to_csv(stats),
+                content_type='text/csv',
+            )
+            response['Content-Disposition'] = (
+                f'attachment; filename="application-stats-{mode}.csv"'
+            )
+            return response
+
+        return Response(ApplicationWeeklyStatsSerializer(stats).data)

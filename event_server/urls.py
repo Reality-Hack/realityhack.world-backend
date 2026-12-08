@@ -134,6 +134,11 @@ urlpatterns = [
         views.admin_queue_rsvp_emails,
         name='admin_queue_rsvp_emails',
     ),
+    path(
+        'application-stats/weekly/',
+        views.ApplicationWeeklyStatsView.as_view(),
+        name='application_weekly_stats',
+    ),
     path('', include(router.urls)),
     path('auth/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('auth/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),

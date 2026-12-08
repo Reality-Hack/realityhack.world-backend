@@ -281,6 +281,7 @@ class EventSerializer(serializers.ModelSerializer):
         ('start_date', 'end_date'),
         ('mentor_start_date', 'mentor_end_date'),
         ('judging_start_date', 'judging_end_date'),
+        ('applications_open_at', 'applications_close_at'),
     ]
 
     class Meta:
@@ -1303,3 +1304,72 @@ class QueueRsvpEmailsSerializer(serializers.Serializer):
         allow_empty=False,
     )
     resend = serializers.BooleanField(default=False)
+
+
+# --- Application weekly stats (response shapes for the OpenAPI schema) ---
+
+class ApplicationStatsGroupValueSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    count = serializers.FloatField(allow_null=True)
+    cumulative = serializers.FloatField(allow_null=True)
+
+
+class ApplicationStatsSeriesSerializer(serializers.Serializer):
+    event_id = serializers.UUIDField()
+    iso_week = serializers.CharField(allow_null=True)
+    count = serializers.IntegerField(allow_null=True)
+    cumulative = serializers.IntegerField(allow_null=True)
+    partial = serializers.BooleanField()
+    groups = ApplicationStatsGroupValueSerializer(many=True)
+
+
+class ApplicationStatsAverageSerializer(serializers.Serializer):
+    count = serializers.FloatField(allow_null=True)
+    cumulative = serializers.FloatField(allow_null=True)
+    groups = ApplicationStatsGroupValueSerializer(many=True)
+
+
+class ApplicationStatsRowSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    label = serializers.CharField()
+    excluded = serializers.BooleanField()
+    partial = serializers.BooleanField()
+    series = ApplicationStatsSeriesSerializer(many=True)
+    average = ApplicationStatsAverageSerializer(allow_null=True)
+    diff_percent = serializers.FloatField(allow_null=True)
+
+
+class ApplicationStatsEventSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    role = serializers.ChoiceField(choices=['focus', 'comparison'])
+    start_date = serializers.DateTimeField()
+    applications_open_at = serializers.DateTimeField(allow_null=True)
+    applications_close_at = serializers.DateTimeField(allow_null=True)
+    open_inferred = serializers.BooleanField()
+    close_inferred = serializers.BooleanField()
+
+
+class ApplicationStatsGroupSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    label = serializers.CharField()
+
+
+class ApplicationStatsSummarySerializer(serializers.Serializer):
+    week_key = serializers.CharField(allow_null=True)
+    week_label = serializers.CharField(allow_null=True)
+    partial = serializers.BooleanField(help_text='True when the summary week is still in progress.')
+    focus_cumulative = serializers.IntegerField(allow_null=True)
+    average_cumulative = serializers.FloatField(allow_null=True)
+    diff_percent = serializers.FloatField(allow_null=True)
+
+
+class ApplicationWeeklyStatsSerializer(serializers.Serializer):
+    mode = serializers.ChoiceField(choices=['calendar', 'relative'])
+    group_by = serializers.ChoiceField(choices=['none', 'participation_class'])
+    participation_classes = serializers.ListField(child=serializers.CharField())
+    focus_event_id = serializers.UUIDField()
+    events = ApplicationStatsEventSerializer(many=True)
+    groups = ApplicationStatsGroupSerializer(many=True)
+    rows = ApplicationStatsRowSerializer(many=True)
+    summary = ApplicationStatsSummarySerializer()
