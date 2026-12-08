@@ -43,6 +43,16 @@ class Event(models.Model):
     judging_start_date = models.DateTimeField(null=True, blank=True)
     judging_end_date = models.DateTimeField(null=True, blank=True)
     rsvp_deadline = models.DateTimeField(null=True, blank=True)
+    applications_open_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="When applications opened. Used for application stats; "
+                  "falls back to the first application received when unset."
+    )
+    applications_close_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="When applications closed. Used for application stats; "
+                  "falls back to the event start date when unset."
+    )
     discord_url = models.URLField(null=True, blank=True)
     special_tracks_url = models.URLField(null=True, blank=True)
     parent_consent_form_url = models.URLField(max_length=500, null=True, blank=True)
