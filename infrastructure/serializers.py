@@ -311,6 +311,8 @@ class PublicEventSerializer(serializers.ModelSerializer):
             'judging_start_date', 'judging_end_date',
             'rsvp_deadline', 'discord_url', 'special_tracks_url',
             'parent_consent_form_url', 'discounts_page_url',
+            'require_table_for_registration', 'require_table_for_census',
+            'max_team_tracks', 'max_team_technology_tracks', 'pencils_down',
         ]
 
 
@@ -841,7 +843,7 @@ class TeamDetailSerializer(serializers.ModelSerializer):
 class TeamCreateSerializer(EventScopedSerializer):
     class Meta:
         model = Team
-        fields = ['id', 'name', 'attendees', 'table', 'team_description']
+        fields = ['id', 'name', 'attendees', 'table', 'team_description', 'community_hack']
 
 
 class TeamUpdateSerializer(EventScopedSerializer):
@@ -883,6 +885,23 @@ class TeamUpdateSerializer(EventScopedSerializer):
             str(hw.id) for hw in instance.event_destiny_hardware.all_events().all()
         ]
         return ret
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        event = self.instance.event if self.instance else event_context.get_current_event()
+        if event:
+            errors = {}
+            limits = [
+                ('event_tracks', event.max_team_tracks, 'track'),
+                ('event_destiny_hardware', event.max_team_technology_tracks, 'technology track'),
+            ]
+            for field, limit, noun in limits:
+                selected = attrs.get(field)
+                if selected is not None and len(selected) > limit:
+                    errors[field] = f"Select up to {limit} {noun}{'' if limit == 1 else 's'}."
+            if errors:
+                raise serializers.ValidationError(errors)
+        return attrs
 
     def update(self, instance, validated_data):
         """Override update to handle event-scoped ManyToMany fields."""
