@@ -9,7 +9,7 @@ from django.views.decorators.cache import cache_page, never_cache
 from django.views.decorators.vary import vary_on_headers
 from django_keycloak_auth.decorators import keycloak_roles
 from django_filters import rest_framework as filters
-from rest_framework import permissions, status, viewsets
+from rest_framework import permissions, serializers as drf_serializers, status, viewsets
 from rest_framework.decorators import api_view
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -431,6 +431,32 @@ class TeamViewSet(EventScopedLoggingViewSet):
             return TeamDetailSerializer
         return TeamSerializer
 
+    TABLE_REQUIRED_ERROR = {"table": "A table is required to register a team for this event."}
+
+    @staticmethod
+    def _has_table(value):
+        """True when a table payload (a PK, or a {'id': ...} dict) names a table."""
+        if isinstance(value, dict):
+            return bool(value.get('id'))
+        return bool(value)
+
+    @staticmethod
+    def _is_community_hack(data):
+        """True when the request marks the team as Community Hack (accepts JSON or form values)."""
+        try:
+            return drf_serializers.BooleanField().to_internal_value(data.get('community_hack', False))
+        except drf_serializers.ValidationError:
+            return False
+
+    def create(self, request, *args, **kwargs):
+        event = self.get_event()
+        # Community Hack teams never need a table.
+        if (event and event.require_table_for_registration
+                and not self._is_community_hack(request.data)
+                and not self._has_table(request.data.get('table'))):
+            return Response(self.TABLE_REQUIRED_ERROR, status=status.HTTP_400_BAD_REQUEST)
+        return super().create(request, *args, **kwargs)
+
     def retrieve(self, request, pk=None):
         event = self.get_event()
         team = get_object_or_404(Team.objects.for_event(event), pk=pk)
@@ -475,7 +501,8 @@ class TeamViewSet(EventScopedLoggingViewSet):
                     {"table": f"Table with id {table_fields.get('id')} does not exist"},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            except AttributeError:
+            except (AttributeError, ValidationError):
+                # AttributeError: payload isn't a dict; ValidationError: id isn't a valid UUID.
                 return Response(
                     {"table": "Invalid table data format. Expected {'id': <table_id>}"},
                     status=status.HTTP_400_BAD_REQUEST

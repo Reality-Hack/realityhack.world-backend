@@ -57,6 +57,30 @@ class Event(models.Model):
     special_tracks_url = models.URLField(null=True, blank=True)
     parent_consent_form_url = models.URLField(max_length=500, null=True, blank=True)
     discounts_page_url = models.URLField(max_length=500, null=True, blank=True)
+    require_table_for_registration = models.BooleanField(
+        default=False,
+        help_text="When enabled, a team must pick a table to be registered."
+    )
+    require_table_for_census = models.BooleanField(
+        default=False,
+        help_text="When enabled, a table counts toward a team's census "
+                  "readiness and teams without one are flagged. Does not "
+                  "block team updates."
+    )
+    max_team_tracks = models.PositiveSmallIntegerField(
+        default=1,
+        help_text="Maximum number of tracks a team can select."
+    )
+    max_team_technology_tracks = models.PositiveSmallIntegerField(
+        default=3,
+        help_text="Maximum number of technology tracks a team can select."
+    )
+    pencils_down = models.BooleanField(
+        default=False,
+        help_text="When enabled, participants can no longer change their team's "
+                  "table, project name, tracks, technology tracks, or special "
+                  "categories. Admins can still edit them."
+    )
     is_active = models.BooleanField(
         default=False,
         help_text="Only one event should be active at a time"
@@ -1438,8 +1462,10 @@ class Project(models.Model):
     event = models.ForeignKey(Event, on_delete=models.CASCADE, related_name='%(class)s_set')
     name = models.CharField(max_length=50)
     description = models.TextField(max_length=1000, blank=False, null=False)
-    repository_location = models.URLField()
-    submission_location = models.URLField()
+    # Optional so teams can save a project before their links exist; the
+    # frontend warns when they're missing.
+    repository_location = models.URLField(blank=True)
+    submission_location = models.URLField(blank=True)
     team = models.OneToOneField(Team, on_delete=models.SET_NULL, null=True)
     census_location_override = models.CharField(max_length=75, null=True, blank=True)
     census_taker_name = models.CharField(max_length=75, null=True, blank=True)

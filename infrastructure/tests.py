@@ -18,7 +18,7 @@ from django.test.client import BOUNDARY, MULTIPART_CONTENT, encode_multipart
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APIClient, APITestCase
 
-from infrastructure import email, factories, keycloak, models, serializers
+from infrastructure import email, factories, keycloak, models, serializers, views
 from infrastructure.utils import event_dates
 from infrastructure.utils.rsvp_helpers import get_or_create_attendee_from_request
 from infrastructure.management.commands import setup_test_data
@@ -410,6 +410,126 @@ class TeamTests(EventTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(new_name, response.json()["name"])
         self.assertNotEqual(self.mock_team["name"], response.json()["name"])
+
+    def _set_event_flags(self, **flags):
+        event = event_context.get_current_event()
+        for name, value in flags.items():
+            setattr(event, name, value)
+        event.save(update_fields=list(flags))
+
+    def test_table_requirement_flags_default_false(self):
+        event = event_context.get_current_event()
+        self.assertFalse(event.require_table_for_registration)
+        self.assertFalse(event.require_table_for_census)
+        data = self.client.get('/events/get-active/').json()
+        self.assertFalse(data['require_table_for_registration'])
+        self.assertFalse(data['require_table_for_census'])
+
+    def test_create_team_without_table_when_not_required(self):
+        response = self.client.post('/teams/', {"name": "No Table Team"})
+        self.assertEqual(response.status_code, 201)
+        self.assertIsNone(response.json()["table"])
+
+    def test_create_team_without_table_when_required_for_registration(self):
+        self._set_event_flags(require_table_for_registration=True)
+        for body in ({"name": "No Table Team"}, {"name": "No Table Team", "table": ""}):
+            response = self.client.post('/teams/', body)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json(), views.TeamViewSet.TABLE_REQUIRED_ERROR)
+
+    def test_create_team_with_table_when_required_for_registration(self):
+        self._set_event_flags(require_table_for_registration=True)
+        table = factories.TableFactory()
+        response = self.client.post('/teams/', {"name": "Table Team", "table": table.id})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(str(table.id), str(response.json()["table"]))
+
+    def test_create_community_hack_team_without_table_when_required_for_registration(self):
+        self._set_event_flags(require_table_for_registration=True)
+        response = self.client.post(
+            '/teams/', {"name": "Community Team", "community_hack": True}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(models.Team.objects.all_events().get(id=response.json()["id"]).community_hack)
+
+    def test_create_team_without_table_when_only_required_for_census(self):
+        self._set_event_flags(require_table_for_census=True)
+        response = self.client.post('/teams/', {"name": "No Table Team"})
+        self.assertEqual(response.status_code, 201)
+
+    def test_partial_update_never_blocked_by_table_flags(self):
+        self._set_event_flags(require_table_for_registration=True, require_table_for_census=True)
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"name": "Renamed"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"table": None}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["table"])
+
+    def test_partial_update_invalid_table_id_returns_400(self):
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"table": {"id": ""}}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("table", response.json())
+
+    def test_partial_update_project_with_blank_urls(self):
+        project = {"name": "Proj", "description": "Desc",
+                   "repository_location": "", "submission_location": ""}
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"project": project}, format='json')
+        self.assertEqual(response.status_code, 200)
+        saved = models.Project.objects.for_event(
+            event_context.get_current_event()).get(team_id=self.mock_team['id'])
+        self.assertEqual(saved.repository_location, "")
+        self.assertEqual(saved.submission_location, "")
+
+    def test_partial_update_project_rejects_non_url(self):
+        project = {"name": "Proj", "description": "Desc",
+                   "repository_location": "github.com/foo", "submission_location": ""}
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"project": project}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("repository_location", response.json())
+
+    def _track_ids(self, model, count):
+        """Create `count` choices of `model` for the current event and return their ids."""
+        event = event_context.get_current_event()
+        return [
+            str(model.objects.create(event=event, code=f"T{i}", name=f"Test {i}").id)
+            for i in range(count)
+        ]
+
+    def test_team_track_limits_default(self):
+        data = self.client.get('/events/get-active/').json()
+        self.assertEqual(data['max_team_tracks'], 1)
+        self.assertEqual(data['max_team_technology_tracks'], 3)
+        self.assertFalse(data['pencils_down'])
+
+    def test_partial_update_tracks_within_limits(self):
+        response = self.client.patch(f"/teams/{self.mock_team['id']}/", {
+            "event_tracks": self._track_ids(models.EventTrack, 1),
+            "event_destiny_hardware": self._track_ids(models.EventDestinyHardware, 3),
+        }, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_partial_update_tracks_over_limits(self):
+        response = self.client.patch(f"/teams/{self.mock_team['id']}/", {
+            "event_tracks": self._track_ids(models.EventTrack, 2),
+            "event_destiny_hardware": self._track_ids(models.EventDestinyHardware, 4),
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("event_tracks", response.json())
+        self.assertIn("event_destiny_hardware", response.json())
+
+    def test_partial_update_tracks_respects_event_config(self):
+        event = event_context.get_current_event()
+        event.max_team_tracks = 2
+        event.save(update_fields=['max_team_tracks'])
+        response = self.client.patch(f"/teams/{self.mock_team['id']}/", {
+            "event_tracks": self._track_ids(models.EventTrack, 2),
+        }, format='json')
+        self.assertEqual(response.status_code, 200)
+
 
 @keycloak_test
 class ProjectTests(EventTestCase):
