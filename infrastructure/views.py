@@ -1332,7 +1332,9 @@ class WorkshopAttendeeViewSet(EventScopedLoggingViewSet):
 
 def preference_auth(fn):
     def wrapper(self, request, pk=None, **kwargs):
-        attendee_preference = get_object_or_404(AttendeePreference, pk=pk)
+        attendee_preference = get_object_or_404(
+            AttendeePreference.objects.for_event(self.get_event()), pk=pk
+        )
         check_user(request, attendee_preference.preferer.id)
         return fn(self, request, pk=pk, **kwargs)
     return wrapper
@@ -1377,9 +1379,10 @@ class AttendeePreferenceViewSet(EventScopedLoggingViewSet):
     def update(self, request, pk=None, **kwargs):
         return super().update(request, pk=pk, **kwargs)
 
+    # DRF routes DELETE to destroy(); a method named delete() is never called.
     @preference_auth
-    def delete(self, request, pk=None, **kwargs):
-        return super().delete(request, pk=pk, **kwargs)
+    def destroy(self, request, pk=None, **kwargs):
+        return super().destroy(request, pk=pk, **kwargs)
 
     def create(self, request, pk=None, **kwargs):
         event = Event.get_active()

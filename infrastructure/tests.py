@@ -38,6 +38,14 @@ class KeycloakTestMiddleware(object):
         request.roles = [
             KeycloakRoles.ATTENDEE, KeycloakRoles.MENTOR, KeycloakRoles.JUDGE, KeycloakRoles.ADMIN, KeycloakRoles.ORGANIZER, KeycloakRoles.VOLUNTEER
         ]
+        # Opt-in overrides so tests can act as a specific, non-admin user:
+        # X-Test-Roles is a comma-separated role list; Authorization is the
+        # Keycloak "sub" (Attendee.authentication_id).
+        test_roles = request.headers.get("X-Test-Roles")
+        if test_roles is not None:
+            request.roles = [role for role in test_roles.split(",") if role]
+        if request.headers.get("Authorization"):
+            request.userinfo = {"sub": request.headers.get("Authorization")}
         # There's condictions for these view_func.cls:
         # 1) @api_view -> view_func.cls is WrappedAPIView (validates in 'keycloak_roles' in decorators.py) -> True
         # 2) When it is a APIView, ViewSet or ModelViewSet with 'keycloak_roles' attribute -> False
@@ -1891,6 +1899,68 @@ class EventRsvpAttendeeOptionsTests(EventTestCase):
         # Should only return the RSVP for the active event, not the other event's RSVP
         self.assertEqual(len(response.json()), 1)
         self.assertEqual(str(self.attendee.id), response.json()[0]['id'])
+
+
+@keycloak_test
+class AttendeePreferenceAuthTests(EventTestCase):
+    """Attendees may only read or change preferences they created."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.owner = factories.AttendeeFactory()
+        self.other = factories.AttendeeFactory()
+        self.preferee = factories.AttendeeFactory()
+        self.preference = models.AttendeePreference.objects.create(
+            event=self.active_event,
+            preferer=self.owner,
+            preferee=self.preferee,
+            preference=models.AttendeePreference.Preference.TBD,
+        )
+        self.url = f'/attendeepreferences/{self.preference.id}/'
+
+    def tearDown(self):
+        setup_test_data.delete_all()
+        super().tearDown()
+
+    def as_attendee(self, attendee):
+        return {
+            'HTTP_AUTHORIZATION': attendee.authentication_id,
+            'HTTP_X_TEST_ROLES': KeycloakRoles.ATTENDEE,
+        }
+
+    def preference_exists(self):
+        return models.AttendeePreference.objects.filter(id=self.preference.id).exists()
+
+    def test_attendee_cannot_delete_another_attendees_preference(self):
+        response = self.client.delete(self.url, **self.as_attendee(self.other))
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.preference_exists())
+
+    def test_attendee_can_delete_own_preference(self):
+        response = self.client.delete(self.url, **self.as_attendee(self.owner))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(self.preference_exists())
+
+    def test_admin_can_delete_any_preference(self):
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(self.preference_exists())
+
+    def test_attendee_cannot_retrieve_another_attendees_preference(self):
+        response = self.client.get(self.url, **self.as_attendee(self.other))
+        self.assertEqual(response.status_code, 403)
+
+    def test_attendee_cannot_update_another_attendees_preference(self):
+        response = self.client.patch(
+            self.url,
+            {'preference': models.AttendeePreference.Preference.YAY},
+            format='json',
+            **self.as_attendee(self.other),
+        )
+        self.assertEqual(response.status_code, 403)
+        self.preference.refresh_from_db()
+        self.assertEqual(self.preference.preference, models.AttendeePreference.Preference.TBD)
 
 
 class RsvpQuestionMigrationTests(TestCase):
