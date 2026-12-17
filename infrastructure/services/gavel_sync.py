@@ -30,7 +30,8 @@ Sync body:
         "send_invites": false
     }
 
-Gavel's responses are passed through to the frontend unchanged.
+Gavel's responses are passed through to the frontend unchanged, except that
+sync results also list the projects that were left out and why.
 """
 import logging
 from dataclasses import dataclass, field
@@ -207,11 +208,17 @@ def sync_event(
     Push all of the event's judgeable projects and judges to Gavel. With
     dry_run, Gavel reports what would change without saving anything; dry
     runs aren't logged.
+
+    The result is Gavel's response plus "skipped_projects": projects that
+    weren't sent (e.g. no table assigned), so admins can fix them.
     """
-    body = dict(build_payload(event).to_json(), dry_run=dry_run, send_invites=send_invites)
+    payload = build_payload(event)
+    body = dict(payload.to_json(), dry_run=dry_run, send_invites=send_invites)
 
     def call():
-        return _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/sync", body))
+        result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/sync", body))
+        result["skipped_projects"] = payload.skipped_projects
+        return result
 
     if dry_run:
         return call()

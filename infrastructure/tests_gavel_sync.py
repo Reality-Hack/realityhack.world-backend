@@ -1,5 +1,5 @@
 """Tests for pushing projects and judges to Gavel."""
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import requests
 from django.core.management import CommandError, call_command
@@ -168,6 +168,9 @@ class GavelSyncTests(EventTestCase):
         self.assertEqual(log.status, models.GavelSyncLog.Status.SUCCESS)
         self.assertEqual(log.triggered_by, self.judge)
         self.assertEqual(log.result, result)
+        self.assertEqual(len(result["skipped_projects"]), 2)
+        # skipped_projects is added by RH.world and never sent to Gavel
+        self.assertNotIn("skipped_projects", body)
 
     def test_resync_sends_same_external_ids(self, request):
         request.return_value = gavel_response(sync_result(self.active_event))
@@ -185,6 +188,12 @@ class GavelSyncTests(EventTestCase):
 
         self.assertTrue(result["dry_run"])
         self.assertTrue(self.sent_body(request)["dry_run"])
+        # previews also say which projects would be left out, so admins can fix them first
+        skipped = {p["name"]: p["reason"] for p in result["skipped_projects"]}
+        self.assertEqual(skipped, {
+            "Floating": "no table assigned",
+            "Community": "community hack",
+        })
         self.assertFalse(models.GavelSyncLog.objects.for_event(self.active_event).exists())
 
     def test_sync_logs_connection_failure(self, request):
@@ -243,7 +252,9 @@ class GavelSyncTests(EventTestCase):
             {"send_invites": True}, format="json",
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), sync_result(self.active_event))
+        synced = response.json()
+        self.assertEqual(len(synced.pop("skipped_projects")), 2)
+        self.assertEqual(synced, sync_result(self.active_event))
         self.assertTrue(self.sent_body(request)["send_invites"])
 
         request.side_effect = requests.Timeout("slow")
@@ -264,7 +275,7 @@ class GavelSyncTests(EventTestCase):
         clear_entry, sync_entry = data["history"]
         self.assertIsNone(clear_entry["result"])
         self.assertIn("slow", clear_entry["error"])
-        self.assertEqual(sync_entry["result"], sync_result(self.active_event))
+        self.assertEqual(sync_entry["result"], dict(synced, skipped_projects=ANY))
         self.assertIsNone(sync_entry["error"])
 
     def test_status_endpoint_reports_gavel_outage(self, request):
