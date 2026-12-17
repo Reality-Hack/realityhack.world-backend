@@ -8,7 +8,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('infrastructure', '0066_event_timezone_and_schedule'),
+        ('infrastructure', '0069_team_formation_directory'),
     ]
 
     operations = [
