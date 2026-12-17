@@ -103,6 +103,17 @@ class Event(models.Model):
         self.save(update_fields=['is_active'])
 
 
+class ShareableProfileField(models.TextChoices):
+    """Profile fields an attendee may choose to show on their team-formation card."""
+    PHOTO = 'photo', _('Photo')
+    BIO = 'bio', _('Bio')
+    EMAIL = 'email', _('Email')
+    DISCORD = 'discord', _('Discord')
+    ROLE = 'role', _('Role')
+    PORTFOLIO = 'portfolio', _('Portfolio')
+    SECONDARY_PORTFOLIO = 'secondary_portfolio', _('Secondary portfolio')
+
+
 class ParticipationRole(models.TextChoices):
     DESIGNER = 'A', _('Digital/Creative Designer')
     DEVELOPER = 'D', _('Developer')
@@ -1278,6 +1289,16 @@ class EventRsvp(models.Model):
         related_name='sponsor_company',
     )
 
+    # Team-formation profile. Read and written only through the typed
+    # serializers in infrastructure/services/team_directory.py.
+    # None = the attendee hasn't chosen yet (the UI nudges them to decide).
+    directory_listed = models.BooleanField(null=True, default=None)
+    # ShareableProfileField values shown on this attendee's card.
+    profile_visible_fields = models.JSONField(default=list, blank=True)
+    # Per-event replacements for RSVP/Attendee/Application values; the source
+    # records are never overwritten.
+    profile_overrides = models.JSONField(default=dict, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1760,8 +1781,19 @@ class AttendeePreference(models.Model):
     preferer = models.ForeignKey(Attendee, null=False, on_delete=models.CASCADE, related_name="attendee_preference_preferer")
     preferee = models.ForeignKey(Attendee, null=False, on_delete=models.CASCADE, related_name="attendee_preference_preferee")
     preference = models.CharField(choices=Preference.choices, null=False, max_length=1, blank=False)
+    # Private note the preferer keeps about this connection ("met at the Unity booth").
+    note = models.TextField(max_length=500, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, null=True)
 
     objects = EventScopedManager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['event', 'preferer', 'preferee'],
+                name='unique_attendee_preference_per_event',
+            ),
+        ]
 
     def __str__(self):
         return f"Preferrer: {self.preferer}, Preferee: {self.preferee}, Preference: {self.preference}"

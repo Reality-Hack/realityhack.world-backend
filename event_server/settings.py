@@ -310,6 +310,7 @@ SPECTACULAR_SETTINGS = {
         'ThemeInterestTrackEnum':
             'infrastructure.models.Application.ThemeInterestTrackChoice',
         'RecommendedForEnum': 'infrastructure.models.ParticipationRole',
+        'ShareableProfileFieldEnum': 'infrastructure.models.ShareableProfileField',
         'AgeGroupEnum': 'infrastructure.models.Application.AgeGroup',
         'GenderIdentityEnum': 'infrastructure.models.Application.GenderIdentities',
         'RaceEthnicGroupEnum': 'infrastructure.models.Application.RaceEthnicGroups',

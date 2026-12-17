@@ -85,6 +85,7 @@ router.register(r'uploaded_files', views.UploadedFileViewSet)
 router.register(r'workshops', views.WorkshopViewSet)
 router.register(r'workshopattendees', views.WorkshopAttendeeViewSet)
 router.register(r'attendeepreferences', views.AttendeePreferenceViewSet)
+router.register(r'connections', views.ConnectionViewSet, basename='connections')
 router.register(r'destinyteams', views.DestinyTeamViewSet)
 router.register(r'destinyteamattendeevibes', views.DestinyTeamAttendeeVibeViewSet)
 router.register(r'eventrsvps', views.EventRsvpViewSet)
@@ -133,6 +134,21 @@ urlpatterns = [
         'applications/queue-rsvp-emails/',
         views.admin_queue_rsvp_emails,
         name='admin_queue_rsvp_emails',
+    ),
+    path(
+        'team-formation/profile/me/',
+        views.TeamFormationProfileView.as_view(),
+        name='team_formation_profile_me',
+    ),
+    path(
+        'team-formation/directory/',
+        views.TeamFormationDirectoryView.as_view(),
+        name='team_formation_directory',
+    ),
+    path(
+        'team-formation/people/<uuid:attendee_id>/',
+        views.TeamFormationPersonView.as_view(),
+        name='team_formation_person',
     ),
     path(
         'application-stats/weekly/',
