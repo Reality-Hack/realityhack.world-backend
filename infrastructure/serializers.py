@@ -281,6 +281,7 @@ class EventSerializer(serializers.ModelSerializer):
         ('start_date', 'end_date'),
         ('mentor_start_date', 'mentor_end_date'),
         ('judging_start_date', 'judging_end_date'),
+        ('applications_open_at', 'applications_close_at'),
     ]
 
     class Meta:
@@ -310,6 +311,8 @@ class PublicEventSerializer(serializers.ModelSerializer):
             'judging_start_date', 'judging_end_date',
             'rsvp_deadline', 'discord_url', 'special_tracks_url',
             'parent_consent_form_url', 'discounts_page_url',
+            'require_table_for_registration', 'require_table_for_census',
+            'max_team_tracks', 'max_team_technology_tracks', 'pencils_down',
         ]
 
 
@@ -752,7 +755,10 @@ class EventRsvpSummarySerializer(EventScopedSerializer):
             "id", "event", "shirt_size", "checked_in_at",
             "communication_platform_username",
             "participation_class", "sponsor_company",
+            "directory_listed",
         ]
+        # Changed only through /team-formation/profile/me/.
+        read_only_fields = ["directory_listed"]
 
 
 class EventRsvpAttendeeOptionSerializer(serializers.Serializer):
@@ -840,7 +846,7 @@ class TeamDetailSerializer(serializers.ModelSerializer):
 class TeamCreateSerializer(EventScopedSerializer):
     class Meta:
         model = Team
-        fields = ['id', 'name', 'attendees', 'table', 'team_description']
+        fields = ['id', 'name', 'attendees', 'table', 'team_description', 'community_hack']
 
 
 class TeamUpdateSerializer(EventScopedSerializer):
@@ -882,6 +888,23 @@ class TeamUpdateSerializer(EventScopedSerializer):
             str(hw.id) for hw in instance.event_destiny_hardware.all_events().all()
         ]
         return ret
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        event = self.instance.event if self.instance else event_context.get_current_event()
+        if event:
+            errors = {}
+            limits = [
+                ('event_tracks', event.max_team_tracks, 'track'),
+                ('event_destiny_hardware', event.max_team_technology_tracks, 'technology track'),
+            ]
+            for field, limit, noun in limits:
+                selected = attrs.get(field)
+                if selected is not None and len(selected) > limit:
+                    errors[field] = f"Select up to {limit} {noun}{'' if limit == 1 else 's'}."
+            if errors:
+                raise serializers.ValidationError(errors)
+        return attrs
 
     def update(self, instance, validated_data):
         """Override update to handle event-scoped ManyToMany fields."""
@@ -1329,3 +1352,211 @@ class GavelSyncStatusSerializer(serializers.Serializer):
     # Gavel's event summary, passed through; null if the event has never been synced
     gavel = serializers.JSONField(allow_null=True)
     history = GavelSyncLogSerializer(many=True)
+
+
+# --- Application weekly stats (response shapes for the OpenAPI schema) ---
+
+class ApplicationStatsGroupValueSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    count = serializers.FloatField(allow_null=True)
+    cumulative = serializers.FloatField(allow_null=True)
+
+
+class ApplicationStatsSeriesSerializer(serializers.Serializer):
+    event_id = serializers.UUIDField()
+    iso_week = serializers.CharField(allow_null=True)
+    count = serializers.IntegerField(allow_null=True)
+    cumulative = serializers.IntegerField(allow_null=True)
+    partial = serializers.BooleanField()
+    groups = ApplicationStatsGroupValueSerializer(many=True)
+
+
+class ApplicationStatsAverageSerializer(serializers.Serializer):
+    count = serializers.FloatField(allow_null=True)
+    cumulative = serializers.FloatField(allow_null=True)
+    groups = ApplicationStatsGroupValueSerializer(many=True)
+
+
+class ApplicationStatsRowSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    label = serializers.CharField()
+    excluded = serializers.BooleanField()
+    partial = serializers.BooleanField()
+    series = ApplicationStatsSeriesSerializer(many=True)
+    average = ApplicationStatsAverageSerializer(allow_null=True)
+    diff_percent = serializers.FloatField(allow_null=True)
+
+
+class ApplicationStatsEventSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    role = serializers.ChoiceField(choices=['focus', 'comparison'])
+    start_date = serializers.DateTimeField()
+    applications_open_at = serializers.DateTimeField(allow_null=True)
+    applications_close_at = serializers.DateTimeField(allow_null=True)
+    open_inferred = serializers.BooleanField()
+    close_inferred = serializers.BooleanField()
+
+
+class ApplicationStatsGroupSerializer(serializers.Serializer):
+    key = serializers.CharField()
+    label = serializers.CharField()
+
+
+class ApplicationStatsSummarySerializer(serializers.Serializer):
+    week_key = serializers.CharField(allow_null=True)
+    week_label = serializers.CharField(allow_null=True)
+    partial = serializers.BooleanField(help_text='True when the summary week is still in progress.')
+    focus_cumulative = serializers.IntegerField(allow_null=True)
+    average_cumulative = serializers.FloatField(allow_null=True)
+    diff_percent = serializers.FloatField(allow_null=True)
+
+
+class ApplicationWeeklyStatsSerializer(serializers.Serializer):
+    mode = serializers.ChoiceField(choices=['calendar', 'relative'])
+    group_by = serializers.ChoiceField(choices=['none', 'participation_class'])
+    participation_classes = serializers.ListField(child=serializers.CharField())
+    focus_event_id = serializers.UUIDField()
+    events = ApplicationStatsEventSerializer(many=True)
+    groups = ApplicationStatsGroupSerializer(many=True)
+    rows = ApplicationStatsRowSerializer(many=True)
+    summary = ApplicationStatsSummarySerializer()
+
+
+# --- Team-formation directory -------------------------------------------------
+# EventRsvp stores the profile settings as JSON. These serializers are the only
+# way in or out, so the OpenAPI schema (and the orval-generated frontend types)
+# get a real shape instead of an untyped object.
+
+class ProfileOverridesSerializer(serializers.Serializer):
+    """One optional value per overridable field. Keep in sync with
+    team_directory.OVERRIDABLE_FIELDS (enforced by a test)."""
+    bio = serializers.CharField(max_length=1000, required=False, allow_null=True, allow_blank=True)
+    email = serializers.EmailField(required=False, allow_null=True, allow_blank=True)
+    discord = serializers.CharField(max_length=40, required=False, allow_null=True, allow_blank=True)
+    portfolio = serializers.URLField(max_length=500, required=False, allow_null=True, allow_blank=True)
+    secondary_portfolio = serializers.URLField(
+        max_length=500, required=False, allow_null=True, allow_blank=True
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            unknown = set(data) - set(self.fields)
+            if unknown:
+                raise serializers.ValidationError(
+                    {key: 'Not an overridable field.' for key in sorted(unknown)}
+                )
+        return super().to_internal_value(data)
+
+
+class ProfileSourceValuesSerializer(serializers.Serializer):
+    """What each overridable field shows when there is no override."""
+    bio = serializers.CharField(allow_null=True)
+    email = serializers.CharField(allow_null=True)
+    discord = serializers.CharField(allow_null=True)
+    portfolio = serializers.CharField(allow_null=True)
+    secondary_portfolio = serializers.CharField(allow_null=True)
+
+
+class ProfileCardSerializer(serializers.Serializer):
+    """What one attendee sees of another. Hidden fields are null."""
+    attendee_id = serializers.UUIDField()
+    first_name = serializers.CharField()
+    last_name = serializers.CharField()
+    participation_class = serializers.ChoiceField(choices=models.ParticipationClass.choices)
+    directory_listed = serializers.BooleanField()
+    participation_role = serializers.ChoiceField(
+        choices=ParticipationRole.choices, allow_null=True
+    )
+    looking_for_team = serializers.BooleanField(
+        allow_null=True, help_text='Participants only: true when they have no team yet.'
+    )
+    team_name = serializers.CharField(allow_null=True)
+    photo_url = serializers.CharField(allow_null=True)
+    bio = serializers.CharField(allow_null=True)
+    email = serializers.CharField(allow_null=True)
+    discord = serializers.CharField(allow_null=True)
+    portfolio = serializers.CharField(allow_null=True)
+    secondary_portfolio = serializers.CharField(allow_null=True)
+
+
+class DirectoryCardSerializer(ProfileCardSerializer):
+    """A card as seen when browsing or scanning, plus whether it's already in
+    the requester's contacts."""
+    connected = serializers.BooleanField(
+        help_text="True when this person is already in the requester's contacts."
+    )
+
+
+class TeamFormationProfileSerializer(serializers.Serializer):
+    """The requesting attendee's own directory settings."""
+    directory_listed = serializers.BooleanField(
+        allow_null=True,
+        help_text='null until the attendee chooses; it cannot be reset to null.',
+    )
+    visible_fields = serializers.ListField(
+        child=serializers.ChoiceField(choices=models.ShareableProfileField.choices),
+        source='profile_visible_fields',
+    )
+    overrides = ProfileOverridesSerializer(source='profile_overrides')
+    source_values = ProfileSourceValuesSerializer(read_only=True)
+    full_card = ProfileCardSerializer(
+        read_only=True,
+        help_text='Your card with every field shown, for previewing visibility choices.',
+    )
+
+    def validate_directory_listed(self, value):
+        if value is None:
+            raise serializers.ValidationError('Choose true or false.')
+        return value
+
+    def validate_visible_fields(self, value):
+        # De-duplicate while keeping the attendee's order.
+        return list(dict.fromkeys(value))
+
+    def to_representation(self, rsvp):
+        from infrastructure.services import team_directory
+        return {
+            'directory_listed': rsvp.directory_listed,
+            'visible_fields': sorted(team_directory.visible_fields(rsvp)),
+            'overrides': team_directory.clean_overrides(rsvp.profile_overrides),
+            'source_values': {
+                field.value: value
+                for field, value in team_directory.source_values(rsvp).items()
+            },
+            'full_card': ProfileCardSerializer(team_directory.full_card(rsvp)).data,
+        }
+
+    def update(self, rsvp, validated_data):
+        from infrastructure.services import team_directory
+        if 'directory_listed' in validated_data:
+            rsvp.directory_listed = validated_data['directory_listed']
+        if 'profile_visible_fields' in validated_data:
+            rsvp.profile_visible_fields = validated_data['profile_visible_fields']
+        if 'profile_overrides' in validated_data:
+            # The whole object is replaced; omitted/null fields use the source
+            # value and "" means the attendee cleared it on purpose.
+            rsvp.profile_overrides = team_directory.clean_overrides(
+                validated_data['profile_overrides']
+            )
+        rsvp.save(update_fields=[
+            'directory_listed', 'profile_visible_fields', 'profile_overrides', 'updated_at',
+        ])
+        return rsvp
+
+
+class ConnectionSerializer(serializers.Serializer):
+    """An entry in the requesting attendee's personal contacts."""
+    id = serializers.UUIDField(read_only=True)
+    note = serializers.CharField(max_length=500, allow_blank=True)
+    created_at = serializers.DateTimeField(read_only=True, allow_null=True)
+    person = ProfileCardSerializer(read_only=True)
+
+
+class ConnectionCreateSerializer(serializers.Serializer):
+    attendee = serializers.UUIDField(help_text='Attendee id, e.g. from a scanned badge QR code.')
+    note = serializers.CharField(max_length=500, allow_blank=True, required=False, default='')
+
+
+class ConnectionUpdateSerializer(serializers.Serializer):
+    note = serializers.CharField(max_length=500, allow_blank=True)

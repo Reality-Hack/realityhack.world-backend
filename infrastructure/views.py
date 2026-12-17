@@ -2,15 +2,17 @@ from django.contrib.auth.models import Group
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError
-from django.http import Http404
+from django.db.models import F, Q
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, render
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import cache_page, never_cache
 from django.views.decorators.vary import vary_on_headers
 from django_keycloak_auth.decorators import keycloak_roles
 from django_filters import rest_framework as filters
-from rest_framework import permissions, status, viewsets
+from rest_framework import permissions, serializers as drf_serializers, status, viewsets
 from rest_framework.decorators import api_view
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
@@ -18,7 +20,14 @@ from infrastructure.keycloak import KeycloakRoles
 from infrastructure.mixins import LoggingMixin, EventScopedLoggingViewSet
 from infrastructure.event_context import get_active_event
 from infrastructure.services.email_queue import send_rsvp_email
+from infrastructure.services import application_stats
 from infrastructure.services import gavel_sync
+from infrastructure.services import team_directory
+from infrastructure.serializers import (ConnectionCreateSerializer,
+                                        ConnectionSerializer,
+                                        ConnectionUpdateSerializer,
+                                        DirectoryCardSerializer,
+                                        TeamFormationProfileSerializer)
 from infrastructure.models import (Application,
                                    Attendee, AttendeePreference,
                                    DestinyTeam, DestinyTeamAttendeeVibe,
@@ -30,8 +39,10 @@ from infrastructure.models import (Application,
                                    Workshop, SponsorEventEngagement,
                                    WorkshopAttendee, EventRsvp, Sponsor, Event,
                                    ConfigurableQuestion, ConfigurableQuestionChoice,
-                                   ApplicationQuestionResponse, GavelSyncLog)
+                                   ApplicationQuestionResponse, GavelSyncLog,
+                                   ParticipationClass, ParticipationRole)
 from infrastructure.serializers import (ApplicationSerializer,
+                                        ApplicationWeeklyStatsSerializer,
                                         GavelSyncLogSerializer,
                                         GavelSyncRequestSerializer,
                                         GavelSyncStatusSerializer,
@@ -433,6 +444,32 @@ class TeamViewSet(EventScopedLoggingViewSet):
             return TeamDetailSerializer
         return TeamSerializer
 
+    TABLE_REQUIRED_ERROR = {"table": "A table is required to register a team for this event."}
+
+    @staticmethod
+    def _has_table(value):
+        """True when a table payload (a PK, or a {'id': ...} dict) names a table."""
+        if isinstance(value, dict):
+            return bool(value.get('id'))
+        return bool(value)
+
+    @staticmethod
+    def _is_community_hack(data):
+        """True when the request marks the team as Community Hack (accepts JSON or form values)."""
+        try:
+            return drf_serializers.BooleanField().to_internal_value(data.get('community_hack', False))
+        except drf_serializers.ValidationError:
+            return False
+
+    def create(self, request, *args, **kwargs):
+        event = self.get_event()
+        # Community Hack teams never need a table.
+        if (event and event.require_table_for_registration
+                and not self._is_community_hack(request.data)
+                and not self._has_table(request.data.get('table'))):
+            return Response(self.TABLE_REQUIRED_ERROR, status=status.HTTP_400_BAD_REQUEST)
+        return super().create(request, *args, **kwargs)
+
     def retrieve(self, request, pk=None):
         event = self.get_event()
         team = get_object_or_404(Team.objects.for_event(event), pk=pk)
@@ -477,7 +514,8 @@ class TeamViewSet(EventScopedLoggingViewSet):
                     {"table": f"Table with id {table_fields.get('id')} does not exist"},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            except AttributeError:
+            except (AttributeError, ValidationError):
+                # AttributeError: payload isn't a dict; ValidationError: id isn't a valid UUID.
                 return Response(
                     {"table": "Invalid table data format. Expected {'id': <table_id>}"},
                     status=status.HTTP_400_BAD_REQUEST
@@ -1307,7 +1345,9 @@ class WorkshopAttendeeViewSet(EventScopedLoggingViewSet):
 
 def preference_auth(fn):
     def wrapper(self, request, pk=None, **kwargs):
-        attendee_preference = get_object_or_404(AttendeePreference, pk=pk)
+        attendee_preference = get_object_or_404(
+            AttendeePreference.objects.for_event(self.get_event()), pk=pk
+        )
         check_user(request, attendee_preference.preferer.id)
         return fn(self, request, pk=pk, **kwargs)
     return wrapper
@@ -1352,9 +1392,10 @@ class AttendeePreferenceViewSet(EventScopedLoggingViewSet):
     def update(self, request, pk=None, **kwargs):
         return super().update(request, pk=pk, **kwargs)
 
+    # DRF routes DELETE to destroy(); a method named delete() is never called.
     @preference_auth
-    def delete(self, request, pk=None, **kwargs):
-        return super().delete(request, pk=pk, **kwargs)
+    def destroy(self, request, pk=None, **kwargs):
+        return super().destroy(request, pk=pk, **kwargs)
 
     def create(self, request, pk=None, **kwargs):
         event = Event.get_active()
@@ -1573,3 +1614,354 @@ def gavel_clear_view(request, event_id):
     except gavel_sync.GavelSyncError as e:
         return _gavel_error(e)
     return Response(result)
+
+
+# Not wrapped in LoggingMixin: it is read-only and its responses (JSON or CSV)
+# are large aggregates that add nothing useful to the request log.
+class ApplicationWeeklyStatsView(APIView):
+    """
+    Week-by-week application counts for a focus event compared against other
+    events, with running totals and the comparison average.
+    """
+    permission_classes = [permissions.AllowAny]
+    keycloak_roles = {
+        'GET': [KeycloakRoles.ORGANIZER, KeycloakRoles.ADMIN],
+    }
+
+    @staticmethod
+    def _list_param(request, name):
+        values = []
+        for raw in request.query_params.getlist(name):
+            values.extend(v.strip() for v in raw.split(',') if v.strip())
+        return values
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter('event', OpenApiTypes.UUID, required=True,
+                             description='Focus event.'),
+            OpenApiParameter('compare', OpenApiTypes.UUID, many=True,
+                             description='Events to compare against (repeat or comma-separate).'),
+            OpenApiParameter('mode', OpenApiTypes.STR, enum=list(application_stats.MODES),
+                             description='calendar: align by ISO week number. '
+                                         'relative: align by weeks since applications opened.'),
+            OpenApiParameter('participation_class', OpenApiTypes.STR, many=True,
+                             enum=list(ParticipationClass.values),
+                             description='Only count these participation classes.'),
+            OpenApiParameter('group_by', OpenApiTypes.STR,
+                             enum=list(application_stats.GROUP_BY_CHOICES),
+                             description='Break counts down by participation class.'),
+            OpenApiParameter('exclude_weeks', OpenApiTypes.STR, many=True,
+                             description='Row keys to drop from running totals and averages.'),
+            OpenApiParameter('export', OpenApiTypes.STR, enum=['csv'],
+                             description='Return a CSV file instead of JSON.'),
+        ],
+        responses={200: ApplicationWeeklyStatsSerializer},
+    )
+    def get(self, request):
+        params = request.query_params
+        errors = {}
+
+        focus = None
+        event_id = params.get('event')
+        if not event_id:
+            errors['event'] = 'This parameter is required.'
+        else:
+            try:
+                focus = Event.objects.get(pk=event_id)
+            except (Event.DoesNotExist, ValidationError, ValueError):
+                errors['event'] = 'Unknown event.'
+
+        compare_ids = list(dict.fromkeys(self._list_param(request, 'compare')))
+        try:
+            comparisons = list(Event.objects.filter(pk__in=compare_ids))
+        except (ValidationError, ValueError):
+            comparisons = []
+        if len(comparisons) != len(compare_ids):
+            errors['compare'] = 'One or more comparison events were not found.'
+        order = {str(pk): i for i, pk in enumerate(compare_ids)}
+        comparisons.sort(key=lambda e: order.get(str(e.pk), 0))
+
+        mode = params.get('mode', application_stats.MODE_RELATIVE)
+        if mode not in application_stats.MODES:
+            errors['mode'] = f'Must be one of {list(application_stats.MODES)}.'
+
+        group_by = params.get('group_by', application_stats.GROUP_BY_NONE)
+        if group_by not in application_stats.GROUP_BY_CHOICES:
+            errors['group_by'] = f'Must be one of {list(application_stats.GROUP_BY_CHOICES)}.'
+
+        classes = self._list_param(request, 'participation_class')
+        invalid = [c for c in classes if c not in ParticipationClass.values]
+        if invalid:
+            errors['participation_class'] = f'Invalid values: {invalid}.'
+
+        if errors:
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
+
+        stats = application_stats.build_weekly_stats(
+            focus,
+            comparisons,
+            mode=mode,
+            participation_classes=classes,
+            group_by=group_by,
+            exclude_weeks=self._list_param(request, 'exclude_weeks'),
+        )
+
+        if params.get('export') == 'csv':
+            response = HttpResponse(
+                application_stats.weekly_stats_to_csv(stats),
+                content_type='text/csv',
+            )
+            response['Content-Disposition'] = (
+                f'attachment; filename="application-stats-{mode}.csv"'
+            )
+            return response
+
+        return Response(ApplicationWeeklyStatsSerializer(stats).data)
+
+
+# --- Team-formation directory -------------------------------------------------
+# Anyone with an RSVP to the event can take part, not only hackers.
+TEAM_FORMATION_ROLES = [
+    KeycloakRoles.ATTENDEE, KeycloakRoles.MENTOR, KeycloakRoles.JUDGE,
+    KeycloakRoles.SPONSOR, KeycloakRoles.VOLUNTEER, KeycloakRoles.ORGANIZER,
+    KeycloakRoles.ADMIN, KeycloakRoles.MEDIA,
+]
+
+
+def _own_rsvp(request, event):
+    attendee = attendee_from_userinfo(request)
+    return get_object_or_404(
+        team_directory.rsvps_for_cards(event), attendee=attendee
+    )
+
+
+class TeamFormationPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+def _directory_cards(event, requester, rsvps):
+    """Cards for browsing or scanning, flagged with whether each person is
+    already in the requester's contacts."""
+    cards = team_directory.build_cards(event, rsvps)
+    connected = set(
+        AttendeePreference.objects.for_event(event)
+        .filter(preferer=requester, preferee_id__in=[c['attendee_id'] for c in cards])
+        .values_list('preferee_id', flat=True)
+    )
+    return [{**card, 'connected': card['attendee_id'] in connected} for card in cards]
+
+
+def _csv_param(request, name):
+    values = []
+    for raw in request.query_params.getlist(name):
+        values.extend(v.strip() for v in raw.split(',') if v.strip())
+    return values
+
+
+class TeamFormationProfileView(LoggingMixin, APIView):
+    """The requesting attendee's directory settings for the active event."""
+    permission_classes = [permissions.AllowAny]
+    keycloak_roles = {
+        'GET': TEAM_FORMATION_ROLES,
+        'PATCH': TEAM_FORMATION_ROLES,
+    }
+
+    @extend_schema(responses={200: TeamFormationProfileSerializer})
+    def get(self, request):
+        rsvp = _own_rsvp(request, get_active_event())
+        return Response(TeamFormationProfileSerializer(rsvp).data)
+
+    @extend_schema(
+        request=TeamFormationProfileSerializer,
+        responses={200: TeamFormationProfileSerializer},
+        description=(
+            'Update directory settings. `overrides`, when sent, replaces the '
+            'stored overrides. Omit a field (or send null) to use the RSVP value; '
+            'send an empty string to show nothing for it.'
+        ),
+    )
+    def patch(self, request):
+        rsvp = _own_rsvp(request, get_active_event())
+        serializer = TeamFormationProfileSerializer(rsvp, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(TeamFormationProfileSerializer(rsvp).data)
+
+
+class TeamFormationDirectoryView(LoggingMixin, APIView):
+    """People in the active event who chose to be listed, excluding the requester.
+
+    There is no browse-everyone view: without a search or filter the result is
+    empty."""
+    permission_classes = [permissions.AllowAny]
+    keycloak_roles = {'GET': TEAM_FORMATION_ROLES}
+    pagination_class = TeamFormationPagination
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter('participation_role', OpenApiTypes.STR, many=True,
+                             enum=list(ParticipationRole.values),
+                             description='Repeat or comma-separate.'),
+            OpenApiParameter('participation_class', OpenApiTypes.STR, many=True,
+                             enum=list(ParticipationClass.values),
+                             description='Repeat or comma-separate.'),
+            OpenApiParameter('looking_for_team', OpenApiTypes.BOOL,
+                             description='Participants with (false) or without (true) a team.'),
+            OpenApiParameter('search', OpenApiTypes.STR, description='Matches first or last name.'),
+        ],
+        responses={200: DirectoryCardSerializer(many=True)},
+    )
+    def get(self, request):
+        event = get_active_event()
+        attendee = attendee_from_userinfo(request)
+        looking = request.query_params.get('looking_for_team')
+        looking_for_team = None
+        if looking is not None and looking != '':
+            looking_for_team = looking.lower() in ('true', '1')
+        criteria = {
+            'participation_roles': _csv_param(request, 'participation_role'),
+            'participation_classes': _csv_param(request, 'participation_class'),
+            'looking_for_team': looking_for_team,
+            'search': request.query_params.get('search', '').strip(),
+        }
+        rsvps = team_directory.filter_directory(
+            team_directory.rsvps_for_cards(event).exclude(attendee=attendee), **criteria
+        )
+        if all(value in (None, '', []) for value in criteria.values()):
+            rsvps = rsvps.none()
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(rsvps, request, view=self)
+        cards = _directory_cards(event, attendee, page)
+        return paginator.get_paginated_response(DirectoryCardSerializer(cards, many=True).data)
+
+
+class TeamFormationPersonView(LoggingMixin, APIView):
+    """One person's card, e.g. after scanning their badge. Works whether or not
+    they are listed in the directory."""
+    permission_classes = [permissions.AllowAny]
+    keycloak_roles = {'GET': TEAM_FORMATION_ROLES}
+
+    @extend_schema(responses={200: DirectoryCardSerializer})
+    def get(self, request, attendee_id):
+        event = get_active_event()
+        rsvp = get_object_or_404(team_directory.rsvps_for_cards(event), attendee_id=attendee_id)
+        card = _directory_cards(event, attendee_from_userinfo(request), [rsvp])[0]
+        return Response(DirectoryCardSerializer(card).data)
+
+
+_CONNECTION_ID = OpenApiParameter('id', OpenApiTypes.UUID, OpenApiParameter.PATH)
+
+
+class ConnectionViewSet(LoggingMixin, viewsets.ViewSet):
+    """The requesting attendee's personal contacts for the active event."""
+    permission_classes = [permissions.AllowAny]
+    keycloak_roles = {
+        'GET': TEAM_FORMATION_ROLES,
+        'POST': TEAM_FORMATION_ROLES,
+        'PATCH': TEAM_FORMATION_ROLES,
+        'DELETE': TEAM_FORMATION_ROLES,
+    }
+    pagination_class = TeamFormationPagination
+
+    def _own_connections(self, request, event):
+        return AttendeePreference.objects.for_event(event).filter(
+            preferer=attendee_from_userinfo(request)
+        )
+
+    @staticmethod
+    def _serialize(event, connections):
+        connections = list(connections)
+        rsvps = team_directory.rsvps_for_cards(event).filter(
+            attendee_id__in=[c.preferee_id for c in connections]
+        )
+        cards = {
+            card['attendee_id']: card
+            for card in team_directory.build_cards(event, rsvps)
+        }
+        return [
+            {'id': c.id, 'note': c.note, 'created_at': c.created_at,
+             'person': cards[c.preferee_id]}
+            for c in connections if c.preferee_id in cards
+        ]
+
+    def _serialize_one(self, event, connection):
+        serialized = self._serialize(event, [connection])
+        if not serialized:
+            raise Http404('This person is not attending the event.')
+        return serialized[0]
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter('search', OpenApiTypes.STR,
+                             description='Matches first name, last name or your note.'),
+        ],
+        responses={200: ConnectionSerializer(many=True)},
+    )
+    def list(self, request):
+        event = get_active_event()
+        connections = self._own_connections(request, event).filter(
+            # Skip people who are no longer attending so pages stay full.
+            preferee_id__in=EventRsvp.objects.for_event(event).values('attendee_id')
+        )
+        for term in request.query_params.get('search', '').split():
+            connections = connections.filter(
+                Q(preferee__first_name__icontains=term)
+                | Q(preferee__last_name__icontains=term)
+                | Q(note__icontains=term)
+            )
+        connections = connections.order_by(F('created_at').desc(nulls_last=True), 'id')
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(connections, request, view=self)
+        return paginator.get_paginated_response(
+            ConnectionSerializer(self._serialize(event, page), many=True).data
+        )
+
+    @extend_schema(
+        request=ConnectionCreateSerializer,
+        responses={201: ConnectionSerializer, 200: ConnectionSerializer},
+        description='Add someone to your contacts. Adding someone already there returns the existing entry.',
+    )
+    def create(self, request):
+        event = get_active_event()
+        payload = ConnectionCreateSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        me = attendee_from_userinfo(request)
+        target_id = payload.validated_data['attendee']
+        if str(target_id) == str(me.id):
+            raise drf_serializers.ValidationError({'attendee': 'You cannot add yourself.'})
+        if not EventRsvp.objects.for_event(event).filter(attendee_id=target_id).exists():
+            raise drf_serializers.ValidationError(
+                {'attendee': 'This person is not attending the event.'}
+            )
+        connection, created = AttendeePreference.objects.for_event(event).get_or_create(
+            event=event, preferer=me, preferee_id=target_id,
+            defaults={
+                'preference': AttendeePreference.Preference.TBD,
+                'note': payload.validated_data['note'],
+            },
+        )
+        data = ConnectionSerializer(self._serialize_one(event, connection)).data
+        return Response(data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    @extend_schema(
+        parameters=[_CONNECTION_ID],
+        request=ConnectionUpdateSerializer,
+        responses={200: ConnectionSerializer},
+    )
+    def partial_update(self, request, pk=None):
+        event = get_active_event()
+        connection = get_object_or_404(self._own_connections(request, event), pk=pk)
+        payload = ConnectionUpdateSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        connection.note = payload.validated_data['note']
+        connection.save(update_fields=['note'])
+        return Response(ConnectionSerializer(self._serialize_one(event, connection)).data)
+
+    @extend_schema(parameters=[_CONNECTION_ID], responses={204: None})
+    def destroy(self, request, pk=None):
+        event = get_active_event()
+        connection = get_object_or_404(self._own_connections(request, event), pk=pk)
+        connection.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)

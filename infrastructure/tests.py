@@ -12,13 +12,13 @@ from django.apps import apps as django_apps
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.http.response import JsonResponse
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from django.test.client import BOUNDARY, MULTIPART_CONTENT, encode_multipart
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.test import APIClient, APITestCase
 
-from infrastructure import email, factories, keycloak, models, serializers
+from infrastructure import email, factories, keycloak, models, serializers, views
 from infrastructure.utils import event_dates
 from infrastructure.utils.rsvp_helpers import get_or_create_attendee_from_request
 from infrastructure.management.commands import setup_test_data
@@ -38,6 +38,14 @@ class KeycloakTestMiddleware(object):
         request.roles = [
             KeycloakRoles.ATTENDEE, KeycloakRoles.MENTOR, KeycloakRoles.JUDGE, KeycloakRoles.ADMIN, KeycloakRoles.ORGANIZER, KeycloakRoles.VOLUNTEER
         ]
+        # Opt-in overrides so tests can act as a specific, non-admin user:
+        # X-Test-Roles is a comma-separated role list; Authorization is the
+        # Keycloak "sub" (Attendee.authentication_id).
+        test_roles = request.headers.get("X-Test-Roles")
+        if test_roles is not None:
+            request.roles = [role for role in test_roles.split(",") if role]
+        if request.headers.get("Authorization"):
+            request.userinfo = {"sub": request.headers.get("Authorization")}
         # There's condictions for these view_func.cls:
         # 1) @api_view -> view_func.cls is WrappedAPIView (validates in 'keycloak_roles' in decorators.py) -> True
         # 2) When it is a APIView, ViewSet or ModelViewSet with 'keycloak_roles' attribute -> False
@@ -410,6 +418,126 @@ class TeamTests(EventTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(new_name, response.json()["name"])
         self.assertNotEqual(self.mock_team["name"], response.json()["name"])
+
+    def _set_event_flags(self, **flags):
+        event = event_context.get_current_event()
+        for name, value in flags.items():
+            setattr(event, name, value)
+        event.save(update_fields=list(flags))
+
+    def test_table_requirement_flags_default_false(self):
+        event = event_context.get_current_event()
+        self.assertFalse(event.require_table_for_registration)
+        self.assertFalse(event.require_table_for_census)
+        data = self.client.get('/events/get-active/').json()
+        self.assertFalse(data['require_table_for_registration'])
+        self.assertFalse(data['require_table_for_census'])
+
+    def test_create_team_without_table_when_not_required(self):
+        response = self.client.post('/teams/', {"name": "No Table Team"})
+        self.assertEqual(response.status_code, 201)
+        self.assertIsNone(response.json()["table"])
+
+    def test_create_team_without_table_when_required_for_registration(self):
+        self._set_event_flags(require_table_for_registration=True)
+        for body in ({"name": "No Table Team"}, {"name": "No Table Team", "table": ""}):
+            response = self.client.post('/teams/', body)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json(), views.TeamViewSet.TABLE_REQUIRED_ERROR)
+
+    def test_create_team_with_table_when_required_for_registration(self):
+        self._set_event_flags(require_table_for_registration=True)
+        table = factories.TableFactory()
+        response = self.client.post('/teams/', {"name": "Table Team", "table": table.id})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(str(table.id), str(response.json()["table"]))
+
+    def test_create_community_hack_team_without_table_when_required_for_registration(self):
+        self._set_event_flags(require_table_for_registration=True)
+        response = self.client.post(
+            '/teams/', {"name": "Community Team", "community_hack": True}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(models.Team.objects.all_events().get(id=response.json()["id"]).community_hack)
+
+    def test_create_team_without_table_when_only_required_for_census(self):
+        self._set_event_flags(require_table_for_census=True)
+        response = self.client.post('/teams/', {"name": "No Table Team"})
+        self.assertEqual(response.status_code, 201)
+
+    def test_partial_update_never_blocked_by_table_flags(self):
+        self._set_event_flags(require_table_for_registration=True, require_table_for_census=True)
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"name": "Renamed"}, format='json')
+        self.assertEqual(response.status_code, 200)
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"table": None}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["table"])
+
+    def test_partial_update_invalid_table_id_returns_400(self):
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"table": {"id": ""}}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("table", response.json())
+
+    def test_partial_update_project_with_blank_urls(self):
+        project = {"name": "Proj", "description": "Desc",
+                   "repository_location": "", "submission_location": ""}
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"project": project}, format='json')
+        self.assertEqual(response.status_code, 200)
+        saved = models.Project.objects.for_event(
+            event_context.get_current_event()).get(team_id=self.mock_team['id'])
+        self.assertEqual(saved.repository_location, "")
+        self.assertEqual(saved.submission_location, "")
+
+    def test_partial_update_project_rejects_non_url(self):
+        project = {"name": "Proj", "description": "Desc",
+                   "repository_location": "github.com/foo", "submission_location": ""}
+        response = self.client.patch(
+            f"/teams/{self.mock_team['id']}/", {"project": project}, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("repository_location", response.json())
+
+    def _track_ids(self, model, count):
+        """Create `count` choices of `model` for the current event and return their ids."""
+        event = event_context.get_current_event()
+        return [
+            str(model.objects.create(event=event, code=f"T{i}", name=f"Test {i}").id)
+            for i in range(count)
+        ]
+
+    def test_team_track_limits_default(self):
+        data = self.client.get('/events/get-active/').json()
+        self.assertEqual(data['max_team_tracks'], 1)
+        self.assertEqual(data['max_team_technology_tracks'], 3)
+        self.assertFalse(data['pencils_down'])
+
+    def test_partial_update_tracks_within_limits(self):
+        response = self.client.patch(f"/teams/{self.mock_team['id']}/", {
+            "event_tracks": self._track_ids(models.EventTrack, 1),
+            "event_destiny_hardware": self._track_ids(models.EventDestinyHardware, 3),
+        }, format='json')
+        self.assertEqual(response.status_code, 200)
+
+    def test_partial_update_tracks_over_limits(self):
+        response = self.client.patch(f"/teams/{self.mock_team['id']}/", {
+            "event_tracks": self._track_ids(models.EventTrack, 2),
+            "event_destiny_hardware": self._track_ids(models.EventDestinyHardware, 4),
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("event_tracks", response.json())
+        self.assertIn("event_destiny_hardware", response.json())
+
+    def test_partial_update_tracks_respects_event_config(self):
+        event = event_context.get_current_event()
+        event.max_team_tracks = 2
+        event.save(update_fields=['max_team_tracks'])
+        response = self.client.patch(f"/teams/{self.mock_team['id']}/", {
+            "event_tracks": self._track_ids(models.EventTrack, 2),
+        }, format='json')
+        self.assertEqual(response.status_code, 200)
+
 
 @keycloak_test
 class ProjectTests(EventTestCase):
@@ -1771,6 +1899,481 @@ class EventRsvpAttendeeOptionsTests(EventTestCase):
         # Should only return the RSVP for the active event, not the other event's RSVP
         self.assertEqual(len(response.json()), 1)
         self.assertEqual(str(self.attendee.id), response.json()[0]['id'])
+
+
+@keycloak_test
+class AttendeePreferenceAuthTests(EventTestCase):
+    """Attendees may only read or change preferences they created."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.owner = factories.AttendeeFactory()
+        self.other = factories.AttendeeFactory()
+        self.preferee = factories.AttendeeFactory()
+        self.preference = models.AttendeePreference.objects.create(
+            event=self.active_event,
+            preferer=self.owner,
+            preferee=self.preferee,
+            preference=models.AttendeePreference.Preference.TBD,
+        )
+        self.url = f'/attendeepreferences/{self.preference.id}/'
+
+    def tearDown(self):
+        setup_test_data.delete_all()
+        super().tearDown()
+
+    def as_attendee(self, attendee):
+        return {
+            'HTTP_AUTHORIZATION': attendee.authentication_id,
+            'HTTP_X_TEST_ROLES': KeycloakRoles.ATTENDEE,
+        }
+
+    def preference_exists(self):
+        return models.AttendeePreference.objects.filter(id=self.preference.id).exists()
+
+    def test_attendee_cannot_delete_another_attendees_preference(self):
+        response = self.client.delete(self.url, **self.as_attendee(self.other))
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.preference_exists())
+
+    def test_attendee_can_delete_own_preference(self):
+        response = self.client.delete(self.url, **self.as_attendee(self.owner))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(self.preference_exists())
+
+    def test_admin_can_delete_any_preference(self):
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(self.preference_exists())
+
+    def test_attendee_cannot_retrieve_another_attendees_preference(self):
+        response = self.client.get(self.url, **self.as_attendee(self.other))
+        self.assertEqual(response.status_code, 403)
+
+    def test_attendee_cannot_update_another_attendees_preference(self):
+        response = self.client.patch(
+            self.url,
+            {'preference': models.AttendeePreference.Preference.YAY},
+            format='json',
+            **self.as_attendee(self.other),
+        )
+        self.assertEqual(response.status_code, 403)
+        self.preference.refresh_from_db()
+        self.assertEqual(self.preference.preference, models.AttendeePreference.Preference.TBD)
+
+
+
+class TeamFormationTestCase(EventTestCase):
+    """Shared people for the team-formation directory and connection tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.me, self.my_rsvp = self.make_person()
+        self.dev, self.dev_rsvp = self.make_person(
+            first_name='Ada', role=models.ParticipationRole.DEVELOPER,
+            listed=True, visible=['bio', 'email', 'photo'],
+        )
+        self.designer, self.designer_rsvp = self.make_person(
+            first_name='Grace', role=models.ParticipationRole.DESIGNER, listed=True,
+        )
+        self.mentor, self.mentor_rsvp = self.make_person(
+            first_name='Mentor', participation_class=models.ParticipationClass.MENTOR,
+            listed=True,
+        )
+        self.unlisted, self.unlisted_rsvp = self.make_person(first_name='Quiet', listed=False)
+        self.undecided, self.undecided_rsvp = self.make_person(first_name='Undecided')
+        self.team = factories.TeamFactory(name='Holo', attendees=[self.designer])
+
+    def tearDown(self):
+        setup_test_data.delete_all()
+        super().tearDown()
+
+    def make_person(self, first_name=None, role=models.ParticipationRole.SPECIALIST,
+                    participation_class=models.ParticipationClass.PARTICIPANT,
+                    listed=None, visible=None, overrides=None, event=None):
+        # application=None: the factory otherwise reuses a random accepted
+        # application, which collides with the one attached to the RSVP below.
+        attendee = factories.AttendeeFactory(
+            application=None, **({'first_name': first_name} if first_name else {})
+        )
+        rsvp = models.EventRsvp.objects.create(
+            attendee=attendee,
+            event=event or self.active_event,
+            application=factories.ApplicationFactory(resume=None),
+            participation_class=participation_class,
+            participation_role=role,
+            communication_platform_username='discord-' + attendee.username[:20],
+            shirt_size=models.ShirtSize.M,
+            us_visa_support_is_required=False,
+            emergency_contact_name='Emergency Contact',
+            personal_phone_number='+19048800020',
+            emergency_contact_phone_number='+14072394137',
+            emergency_contact_email='emergency@example.com',
+            emergency_contact_relationship='Parent',
+            directory_listed=listed,
+            profile_visible_fields=visible or [],
+            profile_overrides=overrides or {},
+        )
+        return attendee, rsvp
+
+    def as_attendee(self, attendee):
+        return {
+            'HTTP_AUTHORIZATION': attendee.authentication_id,
+            'HTTP_X_TEST_ROLES': KeycloakRoles.ATTENDEE,
+        }
+
+    # The directory is empty without a search or filter, so "everyone" is a
+    # filter matching every participation class used in these tests.
+    EVERYONE = '?participation_class=P,M'
+
+    def directory(self, query=EVERYONE):
+        response = self.client.get(f'/team-formation/directory/{query}', **self.as_attendee(self.me))
+        self.assertEqual(response.status_code, 200)
+        return {item['first_name']: item for item in response.json()['results']}
+
+    def connections(self, query=''):
+        response = self.client.get(f'/connections/{query}', **self.as_attendee(self.me))
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+
+
+@keycloak_test
+class TeamFormationDirectoryTests(TeamFormationTestCase):
+    """Directory, scan lookup and profile settings for team formation."""
+
+    def test_directory_lists_only_listed_people_and_not_me(self):
+        self.my_rsvp.directory_listed = True
+        self.my_rsvp.save()
+        self.assertEqual(set(self.directory()), {'Ada', 'Grace', 'Mentor'})
+
+    def test_directory_card_only_contains_card_fields(self):
+        card = self.directory()['Ada']
+        self.assertEqual(set(card), set(serializers.DirectoryCardSerializer().fields))
+        for private in ('emergency_contact_name', 'personal_phone_number', 'shirt_size'):
+            self.assertNotIn(private, card)
+
+    def test_hidden_fields_are_null_and_visible_fields_are_shown(self):
+        card = self.directory()['Ada']
+        self.assertEqual(card['bio'], self.dev.bio)
+        self.assertEqual(card['email'], self.dev.email)
+        self.assertIsNone(card['discord'])
+        self.assertIsNone(card['portfolio'])
+        self.assertIsNone(card['secondary_portfolio'])
+
+    def test_overrides_replace_source_values_without_changing_them(self):
+        self.dev_rsvp.profile_overrides = {'bio': 'Shader wizard'}
+        self.dev_rsvp.save()
+        self.assertEqual(self.directory()['Ada']['bio'], 'Shader wizard')
+        self.dev.refresh_from_db()
+        self.assertNotEqual(self.dev.bio, 'Shader wizard')
+
+    def test_listed_people_always_show_role_and_team_status(self):
+        cards = self.directory()
+        self.assertEqual(cards['Ada']['participation_role'], models.ParticipationRole.DEVELOPER)
+        self.assertTrue(cards['Ada']['looking_for_team'])
+        self.assertIsNone(cards['Ada']['team_name'])
+        self.assertFalse(cards['Grace']['looking_for_team'])
+        self.assertEqual(cards['Grace']['team_name'], 'Holo')
+        self.assertIsNone(cards['Mentor']['looking_for_team'])
+
+    def test_filter_by_participation_role(self):
+        self.assertEqual(set(self.directory('?participation_role=A')), {'Grace'})
+        self.assertEqual(set(self.directory('?participation_role=A,D')), {'Ada', 'Grace'})
+
+    def test_role_is_never_shown_or_filtered_for_non_participants(self):
+        self.mentor_rsvp.participation_role = models.ParticipationRole.DEVELOPER
+        self.mentor_rsvp.profile_visible_fields = ['role']
+        self.mentor_rsvp.save()
+        self.assertIsNone(self.directory()['Mentor']['participation_role'])
+        self.assertNotIn('Mentor', self.directory('?participation_role=D'))
+
+    def test_filter_by_participation_class(self):
+        self.assertEqual(set(self.directory('?participation_class=M')), {'Mentor'})
+
+    def test_filter_by_looking_for_team(self):
+        self.assertEqual(set(self.directory('?looking_for_team=true')), {'Ada'})
+        self.assertEqual(set(self.directory('?looking_for_team=false')), {'Grace'})
+
+    def test_search_by_name(self):
+        self.assertEqual(set(self.directory('?search=gra')), {'Grace'})
+
+    def test_directory_is_empty_without_a_search_or_filter(self):
+        for query in ('', '?search=', '?search=%20%20', '?participation_role=&looking_for_team='):
+            data = self.client.get(
+                f'/team-formation/directory/{query}', **self.as_attendee(self.me)
+            ).json()
+            self.assertEqual((data['count'], data['results']), (0, []), query)
+
+    def test_directory_is_paginated(self):
+        for i in range(3):
+            self.make_person(first_name=f'Zed{i}', listed=True)
+        first = self.client.get(
+            f'/team-formation/directory/{self.EVERYONE}&page_size=4', **self.as_attendee(self.me)
+        ).json()
+        self.assertEqual(first['count'], 6)
+        self.assertEqual(len(first['results']), 4)
+        self.assertIsNotNone(first['next'])
+        rest = self.directory(f'{self.EVERYONE}&page_size=4&page=2')
+        self.assertEqual(set(rest), {'Zed1', 'Zed2'})
+
+    def test_cards_show_whether_i_already_connected(self):
+        models.AttendeePreference.objects.create(
+            event=self.active_event, preferer=self.me, preferee=self.dev,
+        )
+        cards = self.directory()
+        self.assertTrue(cards['Ada']['connected'])
+        self.assertFalse(cards['Grace']['connected'])
+        scanned = self.client.get(
+            f'/team-formation/people/{self.dev.id}/', **self.as_attendee(self.me)
+        ).json()
+        self.assertTrue(scanned['connected'])
+
+    def test_directory_is_scoped_to_the_active_event(self):
+        other_event = factories.EventFactory(is_active=False)
+        self.make_person(first_name='Elsewhere', listed=True, event=other_event)
+        self.assertNotIn('Elsewhere', self.directory())
+
+    # Scan lookup
+
+    def test_scanning_an_unlisted_person_shows_name_and_class_only(self):
+        response = self.client.get(
+            f'/team-formation/people/{self.unlisted.id}/', **self.as_attendee(self.me)
+        )
+        self.assertEqual(response.status_code, 200)
+        card = response.json()
+        self.assertEqual(card['first_name'], 'Quiet')
+        self.assertEqual(card['participation_class'], models.ParticipationClass.PARTICIPANT)
+        for field in ('participation_role', 'looking_for_team', 'team_name', 'bio', 'email',
+                      'discord', 'portfolio', 'secondary_portfolio', 'photo_url'):
+            self.assertIsNone(card[field], field)
+
+    def test_scanning_shows_role_when_made_visible(self):
+        self.unlisted_rsvp.profile_visible_fields = ['role', 'discord']
+        self.unlisted_rsvp.save()
+        card = self.client.get(
+            f'/team-formation/people/{self.unlisted.id}/', **self.as_attendee(self.me)
+        ).json()
+        self.assertEqual(card['participation_role'], models.ParticipationRole.SPECIALIST)
+        self.assertEqual(card['discord'], self.unlisted_rsvp.communication_platform_username)
+
+    def test_scanning_someone_not_at_the_event_is_404(self):
+        response = self.client.get(
+            f'/team-formation/people/{uuid.uuid4()}/', **self.as_attendee(self.me)
+        )
+        self.assertEqual(response.status_code, 404)
+
+    # Profile settings
+
+    def test_profile_starts_undecided_with_source_values(self):
+        response = self.client.get('/team-formation/profile/me/', **self.as_attendee(self.me))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertIsNone(data['directory_listed'])
+        self.assertEqual(data['visible_fields'], [])
+        self.assertEqual(data['overrides'], {})
+        self.assertEqual(data['source_values']['email'], self.me.email)
+        self.assertEqual(data['source_values']['portfolio'], self.my_rsvp.application.portfolio)
+        # The preview card shows everything, but only to its owner.
+        self.assertEqual(data['full_card']['email'], self.me.email)
+        self.assertEqual(data['full_card']['participation_role'], models.ParticipationRole.SPECIALIST)
+        self.assertTrue(data['full_card']['looking_for_team'])
+        self.assertFalse(data['full_card']['directory_listed'])
+
+    def test_patch_profile(self):
+        response = self.client.patch('/team-formation/profile/me/', {
+            'directory_listed': True,
+            'visible_fields': ['bio', 'portfolio', 'bio'],
+            'overrides': {'bio': 'Hi!', 'discord': ''},
+        }, format='json', **self.as_attendee(self.me))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.my_rsvp.refresh_from_db()
+        self.assertTrue(self.my_rsvp.directory_listed)
+        self.assertEqual(self.my_rsvp.profile_visible_fields, ['bio', 'portfolio'])
+        # An empty string is a deliberate "show nothing", not "use the RSVP value".
+        self.assertEqual(self.my_rsvp.profile_overrides, {'bio': 'Hi!', 'discord': ''})
+
+    def test_cleared_override_hides_value_but_missing_override_uses_source(self):
+        self.dev_rsvp.profile_visible_fields = ['bio', 'email', 'discord']
+        self.dev_rsvp.profile_overrides = {'email': '', 'discord': None}
+        self.dev_rsvp.save()
+        card = self.directory()['Ada']
+        self.assertEqual(card['bio'], self.dev.bio)
+        self.assertIsNone(card['email'])
+        self.assertEqual(card['discord'], self.dev_rsvp.communication_platform_username)
+
+    def test_patch_rejects_unknown_fields_and_overrides(self):
+        for payload in (
+            {'visible_fields': ['phone']},
+            {'overrides': {'emergency_contact_name': 'x'}},
+            {'overrides': {'portfolio': 'not a url'}},
+            {'directory_listed': None},
+        ):
+            response = self.client.patch(
+                '/team-formation/profile/me/', payload, format='json', **self.as_attendee(self.me)
+            )
+            self.assertEqual(response.status_code, 400, payload)
+
+    def test_profile_without_rsvp_is_404(self):
+        stranger = factories.AttendeeFactory(application=None)
+        response = self.client.get('/team-formation/profile/me/', **self.as_attendee(stranger))
+        self.assertEqual(response.status_code, 404)
+
+    def test_current_user_payload_exposes_directory_choice(self):
+        data = serializers.EventRsvpSummarySerializer(self.my_rsvp).data
+        self.assertIn('directory_listed', data)
+        self.assertIsNone(data['directory_listed'])
+
+    def test_override_serializer_matches_overridable_fields(self):
+        from infrastructure.services import team_directory
+        expected = {f.value for f in team_directory.OVERRIDABLE_FIELDS}
+        self.assertEqual(set(serializers.ProfileOverridesSerializer().fields), expected)
+        self.assertEqual(set(serializers.ProfileSourceValuesSerializer().fields), expected)
+        card_fields = set(serializers.ProfileCardSerializer().fields)
+        self.assertTrue(expected <= card_fields)
+        self.assertEqual(
+            set(models.ShareableProfileField.values) - expected, {'photo', 'role'},
+            'photo and role are shareable but not overridable',
+        )
+
+
+@keycloak_test
+class ConnectionTests(TeamFormationTestCase):
+    """Personal contacts: always scoped to the requesting attendee."""
+
+    def add(self, attendee, as_who=None, **extra):
+        return self.client.post(
+            '/connections/', {'attendee': str(attendee.id), **extra},
+            format='json', **self.as_attendee(as_who or self.me),
+        )
+
+    def test_add_by_scan_works_for_unlisted_people(self):
+        response = self.add(self.unlisted, note='Met at lunch')
+        self.assertEqual(response.status_code, 201, response.content)
+        data = response.json()
+        self.assertEqual(data['note'], 'Met at lunch')
+        self.assertEqual(data['person']['first_name'], 'Quiet')
+        self.assertIsNone(data['person']['email'])
+        pref = models.AttendeePreference.objects.for_event(self.active_event).get(id=data['id'])
+        self.assertEqual(pref.preference, models.AttendeePreference.Preference.TBD)
+
+    def test_adding_twice_returns_the_existing_connection(self):
+        first = self.add(self.dev).json()
+        second = self.add(self.dev)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()['id'], first['id'])
+        self.assertEqual(
+            models.AttendeePreference.objects.for_event(self.active_event)
+            .filter(preferer=self.me, preferee=self.dev).count(), 1,
+        )
+
+    def test_cannot_add_yourself(self):
+        self.assertEqual(self.add(self.me).status_code, 400)
+
+    def test_cannot_add_someone_not_at_the_event(self):
+        stranger = factories.AttendeeFactory(application=None)
+        self.assertEqual(self.add(stranger).status_code, 400)
+
+    def test_list_shows_only_my_connections_with_their_cards(self):
+        self.add(self.dev)
+        self.add(self.designer, as_who=self.unlisted)
+        data = self.connections()['results']
+        self.assertEqual([c['person']['first_name'] for c in data], ['Ada'])
+        self.assertEqual(data[0]['person']['email'], self.dev.email)
+
+    def test_cards_reflect_current_visibility(self):
+        self.add(self.dev)
+        self.dev_rsvp.profile_visible_fields = []
+        self.dev_rsvp.directory_listed = False
+        self.dev_rsvp.save()
+        person = self.connections()['results'][0]['person']
+        self.assertIsNone(person['email'])
+        self.assertIsNone(person['participation_role'])
+
+    def test_list_is_paginated_newest_first(self):
+        for person in (self.dev, self.designer, self.mentor):
+            self.add(person)
+        first = self.connections('?page_size=2')
+        self.assertEqual(first['count'], 3)
+        self.assertEqual([c['person']['first_name'] for c in first['results']], ['Mentor', 'Grace'])
+        rest = self.connections('?page_size=2&page=2')['results']
+        self.assertEqual([c['person']['first_name'] for c in rest], ['Ada'])
+
+    def test_search_matches_name_or_note(self):
+        self.add(self.dev, note='Unity booth')
+        self.add(self.designer)
+        names = lambda q: {c['person']['first_name'] for c in self.connections(q)['results']}
+        self.assertEqual(names('?search=grace'), {'Grace'})
+        self.assertEqual(names('?search=unity'), {'Ada'})
+        self.assertEqual(names(''), {'Ada', 'Grace'})
+
+    def test_update_note(self):
+        connection = self.add(self.dev).json()
+        response = self.client.patch(
+            f"/connections/{connection['id']}/", {'note': 'Unity booth'},
+            format='json', **self.as_attendee(self.me),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['note'], 'Unity booth')
+
+    def test_cannot_change_or_delete_someone_elses_connection(self):
+        connection = self.add(self.dev).json()
+        url = f"/connections/{connection['id']}/"
+        other = self.as_attendee(self.unlisted)
+        self.assertEqual(self.client.patch(url, {'note': 'x'}, format='json', **other).status_code, 404)
+        self.assertEqual(self.client.delete(url, **other).status_code, 404)
+        self.assertTrue(models.AttendeePreference.objects.for_event(self.active_event)
+                        .filter(id=connection['id']).exists())
+
+    def test_delete_my_connection(self):
+        connection = self.add(self.dev).json()
+        response = self.client.delete(f"/connections/{connection['id']}/", **self.as_attendee(self.me))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(models.AttendeePreference.objects.for_event(self.active_event)
+                         .filter(id=connection['id']).exists())
+
+
+class AttendeePreferenceDedupeMigrationTests(TransactionTestCase):
+    """0069 collapses duplicate connections before adding the unique constraint."""
+    before = [('infrastructure', '0068_event_max_team_technology_tracks_and_more')]
+    after = [('infrastructure', '0069_team_formation_directory')]
+
+    def test_duplicates_collapse_keeping_explicit_preference(self):
+        from django.db import connection
+        from django.db.migrations.executor import MigrationExecutor
+
+        executor = MigrationExecutor(connection)
+        executor.migrate(self.before)
+        old_apps = executor.loader.project_state(self.before).apps
+        Event = old_apps.get_model('infrastructure', 'Event')
+        Attendee = old_apps.get_model('infrastructure', 'Attendee')
+        Preference = old_apps.get_model('infrastructure', 'AttendeePreference')
+
+        event = Event.objects.create(name='Dedupe', start_date='2027-01-01', end_date='2027-01-02')
+        a, b, c = (
+            Attendee.objects.create(username=f'u{i}', email=f'u{i}@example.com',
+                                    us_visa_support_is_required=False,
+                                    emergency_contact_name='x',
+                                    emergency_contact_email='x@example.com',
+                                    emergency_contact_relationship='x')
+            for i in range(3)
+        )
+        Preference.objects.create(event=event, preferer=a, preferee=b, preference='T')
+        Preference.objects.create(event=event, preferer=a, preferee=b, preference='Y')
+        Preference.objects.create(event=event, preferer=a, preferee=b, preference='T')
+        Preference.objects.create(event=event, preferer=a, preferee=c, preference='T')
+
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        executor.migrate(self.after)
+        new_apps = executor.loader.project_state(self.after).apps
+        Preference = new_apps.get_model('infrastructure', 'AttendeePreference')
+
+        kept = Preference.objects.filter(preferer_id=a.id, preferee_id=b.id)
+        self.assertEqual(list(kept.values_list('preference', flat=True)), ['Y'])
+        self.assertEqual(Preference.objects.filter(preferer_id=a.id, preferee_id=c.id).count(), 1)
 
 
 class RsvpQuestionMigrationTests(TestCase):
