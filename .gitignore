@@ -103,3 +103,5 @@ keycloak_data/
 .env*
 
 exports/
+# Huey task queue (local SQLite storage)
+huey.db*

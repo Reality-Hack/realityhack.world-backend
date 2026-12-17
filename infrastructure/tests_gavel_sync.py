@@ -1,0 +1,293 @@
+"""Tests for pushing projects and judges to Gavel."""
+from unittest.mock import ANY, MagicMock, patch
+
+import requests
+from django.core.management import CommandError, call_command
+from django.test import override_settings
+from rest_framework.test import APIClient
+
+from infrastructure import event_context, factories, models
+from infrastructure.services import gavel_sync
+from infrastructure.tests import EventTestCase
+
+GAVEL_SETTINGS = {
+    "GAVEL_URL": "https://gavel.example.com/",
+    "GAVEL_SYNC_TOKEN": "secret-token",
+}
+
+
+def gavel_response(body=None, status_code=200):
+    response = MagicMock(ok=status_code < 400, status_code=status_code, text=str(body))
+    response.json.return_value = body
+    return response
+
+
+def gavel_summary(event):
+    totals = {"total": 1, "active": 1, "locked": 0}
+    return {
+        "external_id": str(event.id),
+        "name": event.name,
+        "last_synced": "2026-12-05T12:00:00Z",
+        "projects": totals,
+        "judges": totals,
+    }
+
+
+def sync_result(event, dry_run=False):
+    counts = {"created": 1, "updated": 0, "unchanged": 0, "deactivated": 0, "locked": 0}
+    return {
+        "dry_run": dry_run,
+        "event": gavel_summary(event),
+        "projects": counts,
+        "judges": counts,
+    }
+
+
+@override_settings(**GAVEL_SETTINGS)
+@patch("infrastructure.services.gavel_sync.requests.request")
+class GavelSyncTests(EventTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.location = factories.LocationFactory(
+            building=models.Location.Building.STATA,
+            room=models.Location.Room.ROOM_124,
+        )
+
+        table = factories.TableFactory(number=7, location=self.location)
+        self.team = factories.TeamFactory(name="Team Rocket", table=table)
+        self.project = factories.ProjectFactory(name="Rocket VR", team=self.team)
+        self.project.save()
+
+        no_table_team = factories.TeamFactory(name="Tableless")
+        self.no_table_project = factories.ProjectFactory(
+            name="Floating", team=no_table_team
+        )
+        self.no_table_project.save()
+
+        community_team = factories.TeamFactory(
+            name="Open Lab", table=factories.TableFactory(location=self.location),
+            community_hack=True,
+        )
+        self.community_project = factories.ProjectFactory(
+            name="Community", team=community_team
+        )
+        self.community_project.save()
+
+        self.judge = factories.AttendeeFactory(
+            first_name="Ada", last_name="Lovelace", email="ada@example.com"
+        )
+        self.make_rsvp(self.judge, models.ParticipationClass.JUDGE)
+        canceled = factories.AttendeeFactory()
+        self.make_rsvp(
+            canceled, models.ParticipationClass.JUDGE, models.EventRsvp.Status.CANCELED
+        )
+        self.make_rsvp(factories.AttendeeFactory(), models.ParticipationClass.PARTICIPANT)
+
+        self.event_url = f"https://gavel.example.com/api/events/{self.active_event.id}"
+
+    def make_rsvp(self, attendee, participation_class, status=None, event=None):
+        return models.EventRsvp.objects.create(
+            event=event or self.active_event,
+            attendee=attendee,
+            participation_class=participation_class,
+            status=status or models.EventRsvp.Status.RSVP,
+            us_visa_support_is_required=False,
+            emergency_contact_name="Emergency Contact",
+            personal_phone_number="+19048800020",
+            emergency_contact_phone_number="+14072394137",
+            emergency_contact_email=attendee.email,
+            emergency_contact_relationship="Parent",
+        )
+
+    def sent_body(self, request):
+        return request.call_args.kwargs["json"]
+
+    def test_payload_contains_judgeable_projects_only(self, request):
+        payload = gavel_sync.build_payload(self.active_event)
+
+        self.assertEqual(payload.projects, [{
+            "external_id": str(self.project.id),
+            "name": "Rocket VR",
+            "location": "32-124, Table 7",
+            "description": "By Team Rocket",
+        }])
+        skipped = {p["name"]: p["reason"] for p in payload.skipped_projects}
+        self.assertEqual(skipped, {
+            "Floating": "no table assigned",
+            "Community": "community hack",
+        })
+
+    def test_payload_contains_active_judges_only(self, request):
+        payload = gavel_sync.build_payload(self.active_event)
+
+        self.assertEqual(payload.judges, [{
+            "external_id": str(self.judge.id),
+            "name": "Ada Lovelace",
+            "email": "ada@example.com",
+            "description": "",
+        }])
+
+    def test_payload_is_scoped_to_event(self, request):
+        other_event = factories.EventFactory()
+        event_context.set_current_event(other_event)
+        other_team = factories.TeamFactory(
+            table=factories.TableFactory(location=factories.LocationFactory())
+        )
+        factories.ProjectFactory(team=other_team).save()
+        self.make_rsvp(
+            factories.AttendeeFactory(), models.ParticipationClass.JUDGE,
+            event=other_event,
+        )
+        event_context.set_current_event(self.active_event)
+
+        payload = gavel_sync.build_payload(self.active_event)
+
+        self.assertEqual(len(payload.projects), 1)
+        self.assertEqual(len(payload.judges), 1)
+        self.assertEqual(payload.to_json()["name"], self.active_event.name)
+
+    def test_sync_posts_to_event_scoped_endpoint_and_logs(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event))
+
+        result = gavel_sync.sync_event(self.active_event, triggered_by=self.judge)
+
+        method, url = request.call_args.args
+        self.assertEqual((method, url), ("POST", f"{self.event_url}/sync"))
+        self.assertEqual(
+            request.call_args.kwargs["headers"], {"Authorization": "Bearer secret-token"}
+        )
+        body = self.sent_body(request)
+        self.assertEqual(body["name"], self.active_event.name)
+        self.assertEqual(len(body["projects"]), 1)
+        self.assertEqual(len(body["judges"]), 1)
+        self.assertEqual((body["dry_run"], body["send_invites"]), (False, False))
+
+        log = models.GavelSyncLog.objects.for_event(self.active_event).get()
+        self.assertEqual(log.action, models.GavelSyncLog.Action.SYNC)
+        self.assertEqual(log.status, models.GavelSyncLog.Status.SUCCESS)
+        self.assertEqual(log.triggered_by, self.judge)
+        self.assertEqual(log.result, result)
+        self.assertEqual(len(result["skipped_projects"]), 2)
+        # skipped_projects is added by RH.world and never sent to Gavel
+        self.assertNotIn("skipped_projects", body)
+
+    def test_resync_sends_same_external_ids(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event))
+
+        gavel_sync.sync_event(self.active_event)
+        gavel_sync.sync_event(self.active_event)
+
+        first, second = (call.kwargs["json"] for call in request.call_args_list)
+        self.assertEqual(first, second)
+
+    def test_dry_run_is_not_logged(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event, dry_run=True))
+
+        result = gavel_sync.sync_event(self.active_event, dry_run=True, send_invites=True)
+
+        self.assertTrue(result["dry_run"])
+        self.assertTrue(self.sent_body(request)["dry_run"])
+        # previews also say which projects would be left out, so admins can fix them first
+        skipped = {p["name"]: p["reason"] for p in result["skipped_projects"]}
+        self.assertEqual(skipped, {
+            "Floating": "no table assigned",
+            "Community": "community hack",
+        })
+        self.assertFalse(models.GavelSyncLog.objects.for_event(self.active_event).exists())
+
+    def test_sync_logs_connection_failure(self, request):
+        request.side_effect = requests.ConnectionError("unreachable")
+
+        with self.assertRaisesMessage(gavel_sync.GavelSyncError, "unreachable"):
+            gavel_sync.sync_event(self.active_event)
+
+        log = models.GavelSyncLog.objects.for_event(self.active_event).get()
+        self.assertEqual(log.status, models.GavelSyncLog.Status.ERROR)
+        self.assertIn("unreachable", log.error)
+
+    def test_sync_reports_gavel_error_message(self, request):
+        request.return_value = gavel_response(
+            {"error": "judges[0] is missing name"}, status_code=400
+        )
+
+        with self.assertRaisesMessage(gavel_sync.GavelSyncError, "judges[0] is missing name"):
+            gavel_sync.sync_event(self.active_event)
+
+    @override_settings(GAVEL_URL="")
+    def test_sync_requires_configuration(self, request):
+        with self.assertRaises(gavel_sync.GavelSyncError) as raised:
+            gavel_sync.sync_event(self.active_event)
+
+        request.assert_not_called()
+        self.assertEqual(raised.exception.status_code, 503)
+
+    def test_clear_posts_to_clear_endpoint(self, request):
+        request.return_value = gavel_response({
+            "event": gavel_summary(self.active_event),
+            "deleted": {"projects": 1, "judges": 1},
+            "deactivated": {"projects": 0, "judges": 0},
+        })
+
+        gavel_sync.clear_event(self.active_event)
+
+        self.assertEqual(request.call_args.args, ("POST", f"{self.event_url}/clear"))
+        log = models.GavelSyncLog.objects.for_event(self.active_event).get()
+        self.assertEqual(log.action, models.GavelSyncLog.Action.CLEAR)
+        self.assertEqual(log.status, models.GavelSyncLog.Status.SUCCESS)
+
+    def test_status_endpoint_for_unsynced_event(self, request):
+        request.return_value = gavel_response({"error": "not found"}, status_code=404)
+
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"gavel": None, "history": []})
+        self.assertEqual(request.call_args.args, ("GET", self.event_url))
+
+    def test_sync_status_and_history_endpoints(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event))
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync",
+            {"send_invites": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        synced = response.json()
+        self.assertEqual(len(synced.pop("skipped_projects")), 2)
+        self.assertEqual(synced, sync_result(self.active_event))
+        self.assertTrue(self.sent_body(request)["send_invites"])
+
+        request.side_effect = requests.Timeout("slow")
+        response = self.client.post(f"/events/{self.active_event.id}/gavel-clear")
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("slow", response.json()["error"])
+
+        request.side_effect = None
+        request.return_value = gavel_response(gavel_summary(self.active_event))
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["gavel"], gavel_summary(self.active_event))
+        self.assertEqual(
+            [(entry["action"], entry["status"]) for entry in data["history"]],
+            [("clear", "error"), ("sync", "success")],
+        )
+        clear_entry, sync_entry = data["history"]
+        self.assertIsNone(clear_entry["result"])
+        self.assertIn("slow", clear_entry["error"])
+        self.assertEqual(sync_entry["result"], dict(synced, skipped_projects=ANY))
+        self.assertIsNone(sync_entry["error"])
+
+    def test_status_endpoint_reports_gavel_outage(self, request):
+        request.side_effect = requests.ConnectionError("unreachable")
+
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("unreachable", response.json()["error"])
+
+    def test_management_command(self, request):
+        request.return_value = gavel_response({"error": "bad token"}, status_code=401)
+
+        with self.assertRaisesMessage(CommandError, "bad token"):
+            call_command("sync_gavel", "--event", str(self.active_event.id))

@@ -85,6 +85,7 @@ router.register(r'uploaded_files', views.UploadedFileViewSet)
 router.register(r'workshops', views.WorkshopViewSet)
 router.register(r'workshopattendees', views.WorkshopAttendeeViewSet)
 router.register(r'attendeepreferences', views.AttendeePreferenceViewSet)
+router.register(r'connections', views.ConnectionViewSet, basename='connections')
 router.register(r'destinyteams', views.DestinyTeamViewSet)
 router.register(r'destinyteamattendeevibes', views.DestinyTeamAttendeeVibeViewSet)
 router.register(r'eventrsvps', views.EventRsvpViewSet)
@@ -134,6 +135,26 @@ urlpatterns = [
         views.admin_queue_rsvp_emails,
         name='admin_queue_rsvp_emails',
     ),
+    path(
+        'team-formation/profile/me/',
+        views.TeamFormationProfileView.as_view(),
+        name='team_formation_profile_me',
+    ),
+    path(
+        'team-formation/directory/',
+        views.TeamFormationDirectoryView.as_view(),
+        name='team_formation_directory',
+    ),
+    path(
+        'team-formation/people/<uuid:attendee_id>/',
+        views.TeamFormationPersonView.as_view(),
+        name='team_formation_person',
+    ),
+    path(
+        'application-stats/weekly/',
+        views.ApplicationWeeklyStatsView.as_view(),
+        name='application_weekly_stats',
+    ),
     path('', include(router.urls)),
     path('auth/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
     path('auth/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
@@ -141,6 +162,8 @@ urlpatterns = [
     path('schema/spectacular/', SpectacularAPIView.as_view(), name='schema'),
     path('me/', views.me, name='me'),
     path('events/<str:event_id>/activate', views.activate_event, name='activate_event'),
+    path('events/<str:event_id>/gavel-sync', views.gavel_sync_view, name='gavel_sync'),
+    path('events/<str:event_id>/gavel-clear', views.gavel_clear_view, name='gavel_clear'),
     # path("lighthouse/", views.lighthouse, name="lighthouse"),
     # path(
     #     "lighthouse/<str:table_number>/",
