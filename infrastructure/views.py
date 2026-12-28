@@ -1585,7 +1585,7 @@ GAVEL_ERROR_RESPONSES = {
     ),
 )
 @api_view(['GET', 'POST'])
-@keycloak_roles([KeycloakRoles.ADMIN])
+@keycloak_roles([KeycloakRoles.GAVEL])
 def gavel_sync_view(request, event_id):
     event = get_object_or_404(Event, pk=event_id)
     if request.method == 'GET':
@@ -1617,7 +1617,7 @@ def gavel_sync_view(request, event_id):
     ),
 )
 @api_view(['POST'])
-@keycloak_roles([KeycloakRoles.ADMIN])
+@keycloak_roles([KeycloakRoles.GAVEL])
 def gavel_clear_view(request, event_id):
     event = get_object_or_404(Event, pk=event_id)
     try:

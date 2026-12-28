@@ -85,6 +85,11 @@ Set these in `.env`:
 | `GAVEL_SYNC_TIMEOUT` | `30` | Seconds to wait for a sync or clear. |
 | `GAVEL_STATUS_TIMEOUT` | `5` | Seconds to wait for the status shown when the page loads, so it fails fast when Gavel is down. |
 
+The Gavel endpoints need the `gavel` Keycloak client role
+(`gavel:<EVENT_YEAR>`, `KeycloakRoles.GAVEL`). Admin alone doesn't include it,
+so assign it to the people who run judging before deploying, or they lose
+access.
+
 Without `GAVEL_URL` and `GAVEL_SYNC_TOKEN`, the Gavel endpoints return 503.
 Gavel's request errors (400, 404, 409) are passed through with its `code` and
 `details`; other Gavel failures become a 502. See Gavel's `runbook.md` for its

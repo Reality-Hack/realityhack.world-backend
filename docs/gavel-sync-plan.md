@@ -114,30 +114,26 @@ This comes before the later phases so their response changes reach the frontend 
 
 ## Phase 3 — Access: a `gavel` role and a tile on the admin dashboard (P5)
 
-Independent of Phases 4–8.
+**Code done 2026-12-29 (not yet committed),** on `gavel-sync-phase-3` in the backend and frontend. **The Keycloak role still has to be created and assigned before the backend deploys.**
 
-The gavel role is an add-on to the admin role, not a role on its own. Gavel features need **both** `admin` and `gavel`. Admins without the gavel role simply don't see them, and the gavel role alone grants nothing.
+The `gavel` role alone grants Gavel features, and admin alone doesn't include it. This was first built as "admin plus gavel" and changed to gavel only: the role goes to a few trusted people on purpose, the check stays a plain `keycloak_roles`, and a judging lead can later get it without full admin. The cost is no safety net if the role is assigned to the wrong person.
 
 **Keycloak**
-- [ ] Create the client role `gavel:<EVENT_YEAR>` and assign it to the admins who run judging. This follows the current year-suffixed roles. `docs/event-scoped-auth-plan.md` will convert it along with the others.
+- [ ] Create the client role `gavel:<EVENT_YEAR>` and assign it to the people who run judging. This follows the current year-suffixed roles. `docs/event-scoped-auth-plan.md` will convert it along with the others.
 
 **Backend**
-- [ ] Add `KeycloakRoles.GAVEL = f"gavel:{EVENT_YEAR}"`.
-- [ ] `@keycloak_roles([...])` lets a request through if the user has *any* listed role (`django_keycloak_auth/decorators.py`). Requiring both therefore means stacking two decorators: `@keycloak_roles([KeycloakRoles.ADMIN])` and `@keycloak_roles([KeycloakRoles.GAVEL])`. Alternatively, write a small helper, e.g. `gavel_admin_required`, that applies both. Use it on `gavel_sync_view`, `gavel_clear_view` and the later Gavel endpoints (invites, event state).
-- [ ] Tests: admin plus gavel is allowed in. Admin only, gavel only, and other roles get a 403.
+- [x] Add `KeycloakRoles.GAVEL = f"gavel:{EVENT_YEAR}"`.
+- [x] Gate `gavel_sync_view` and `gavel_clear_view` with `@keycloak_roles([KeycloakRoles.GAVEL])`, replacing `ADMIN`. Later Gavel endpoints (invites, event state) use the same check.
+- [x] Tests: gavel alone, and admin plus gavel, are allowed. Admin without gavel, and other roles, get a 403 and Gavel is never called. The test middleware's default roles now include `GAVEL`, so existing endpoint tests keep passing; the refused cases use `X-Test-Roles`.
 
 **Frontend**
-- [ ] Add `isGavel` to `RoleFlags` and `AuthContext`, from `session.roles.includes('gavel')`. `filterEventRoles` already strips the year.
-- [ ] In `capabilities.ts`, change the grant to `grant(flags.gavelSync && isFullAdmin && isGavel, 'admin.judgingSync')`. Admins already have `admin.dashboard`, so the tile is reachable without other changes.
-- [ ] Move the route from `/judging-sync` to `/admin/judging-sync`, under `AdminLayout`. Update `ROUTE_POLICIES` to `{ prefix: '/admin/judging-sync', capability: 'admin.judgingSync' }`, and redirect the old path.
-- [ ] Remove the **Judging Sync** item from the side nav in `useNavigationAccess.tsx`.
-- [ ] Add a tile to `ADMIN_TILES` in `src/app/(dashboard)/admin/page.tsx`: `{ href: '/admin/judging-sync', label: 'Judging Sync', capability: 'admin.judgingSync' }`.
-- [ ] Replace the page's own `isAdmin` check (`judging-sync/page.tsx`, around line 122) with `can('admin.judgingSync')`.
-- [ ] Update `routeAccess.test.ts`:
-  - admin plus gavel gets the capability
-  - admin only, gavel only, volunteer and organizer don't
-  - `/admin/judging-sync` resolves to `admin.judgingSync`
-  - the tile only shows with the capability
+- [x] Add `isGavelAdmin` to `RoleFlags` and `AuthContext`, from `session.roles.includes('gavel')`.
+- [x] `grant(flags.gavelSync && isGavelAdmin, 'admin.judgingSync')`.
+- [x] Move the route to `/admin/judging-sync` under `AdminLayout`, and the page file to `src/app/(dashboard)/admin/judging-sync/page.tsx`. The old `/judging-sync` path is dropped with no redirect, since it was never fully deployed.
+- [x] Remove **Judging Sync** from the side nav and add a tile to `ADMIN_TILES`.
+- [x] The page's access check is renamed to `canManageJudgingSync`, and its message mentions the gavel role.
+- [x] Tests in `routeAccess.test.ts`: gavel alone and admin plus gavel get the capability; admin, volunteer and organizer without it don't; the feature flag off hides it; both paths resolve and are allowed for gavel holders.
+- Someone with gavel but no staff role can open `/admin/judging-sync` directly, but can't reach the `/admin` dashboard where the tile is. If gavel-only users ever become common, also grant `admin.dashboard` to gavel holders.
 
 ## Phase 4 — A more informative preview (P6, P11)
 
@@ -269,7 +265,7 @@ Independent of Phases 4–6.
   - judges with no event follow the global setting
 
 **Backend / Frontend**
-- [ ] Pass the endpoint through, gated by the gavel role. Show the state on the sync page with Open, Close and Archive buttons.
+- [ ] Pass the endpoint through, gated by the gavel role (`@keycloak_roles([KeycloakRoles.GAVEL])`). Show the state on the sync page with Open, Close and Archive buttons.
 
 ## Phase 8 — Smaller fixes (P10, P12)
 
@@ -290,7 +286,7 @@ Do this alongside Phase 1, then keep it current as each phase lands.
 **Backend `README.md` / `.env.example`**
 - [x] `GAVEL_URL`: use `http://localhost:8080` when Gavel runs on the same machine. A LAN IP goes stale when the network changes, so `GET /gavel-sync` times out after `GAVEL_SYNC_TIMEOUT` and returns a 502.
 - [x] `GAVEL_SYNC_TOKEN` and `GAVEL_SYNC_TIMEOUT`.
-- [ ] The `gavel:<EVENT_YEAR>` Keycloak role gives access to the sync endpoints (Phase 3).
+- [x] The `gavel:<EVENT_YEAR>` Keycloak role gives access to the sync endpoints (Phase 3).
 
 **Frontend `README.md` / `.env.example`**
 - [x] `VITE_IS_GAVEL_SYNC_ENABLED` turns the feature on. Users also need the `gavel` role.
@@ -301,7 +297,7 @@ Do this alongside Phase 1, then keep it current as each phase lands.
 
 Settled 2026-12-26.
 
-1. **Gavel role:** an add-on to the admin role. Gavel features need both `admin` and `gavel`. Admins without the gavel role don't see them (Phase 3).
+1. **Gavel role:** the `gavel` role alone grants Gavel features, and admin doesn't include it (Phase 3). Revised 2026-12-29 from "an add-on to admin that needs both".
 2. **Deactivation guard:** a fixed count (`sync_max_deactivations`). Sync never deactivates once judging has started (Phase 5).
 3. **Preview:** runs automatically when the page loads (Phase 4).
 4. **Judge links:** link to `/admin/rsvp/judges?search=<email>` if that's a small change, which it looks like it is. Otherwise judge rows get no link and only project rows link to their teams (Phase 4).

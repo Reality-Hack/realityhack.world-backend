@@ -36,7 +36,8 @@ class KeycloakTestMiddleware(object):
 
     def process_view(self, request, view_func, view_args, view_kwargs):
         request.roles = [
-            KeycloakRoles.ATTENDEE, KeycloakRoles.MENTOR, KeycloakRoles.JUDGE, KeycloakRoles.ADMIN, KeycloakRoles.ORGANIZER, KeycloakRoles.VOLUNTEER
+            KeycloakRoles.ATTENDEE, KeycloakRoles.MENTOR, KeycloakRoles.JUDGE, KeycloakRoles.ADMIN, KeycloakRoles.ORGANIZER, KeycloakRoles.VOLUNTEER,
+            KeycloakRoles.GAVEL,
         ]
         # Opt-in overrides so tests can act as a specific, non-admin user:
         # X-Test-Roles is a comma-separated role list; Authorization is the

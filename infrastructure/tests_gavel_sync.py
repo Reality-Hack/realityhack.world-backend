@@ -7,6 +7,7 @@ from django.test import override_settings
 from rest_framework.test import APIClient
 
 from infrastructure import event_context, factories, models
+from infrastructure.keycloak import KeycloakRoles
 from infrastructure.services import gavel_sync
 from infrastructure.tests import EventTestCase
 
@@ -403,6 +404,36 @@ class GavelSyncTests(EventTestCase):
         request.return_value = gavel_response(sync_result(self.active_event))
         gavel_sync.sync_event(self.active_event)
         self.assertEqual(request.call_args.kwargs["timeout"], 30)
+
+    def test_endpoints_need_gavel_role(self, request):
+        request.return_value = gavel_response(gavel_summary(self.active_event))
+        roles = KeycloakRoles
+        # admin alone doesn't include the gavel role
+        refused = [
+            [roles.ADMIN],
+            [roles.ADMIN, roles.ORGANIZER, roles.VOLUNTEER],
+            [roles.ATTENDEE, roles.JUDGE],
+        ]
+        endpoints = [
+            ("get", f"/events/{self.active_event.id}/gavel-sync"),
+            ("post", f"/events/{self.active_event.id}/gavel-sync"),
+            ("post", f"/events/{self.active_event.id}/gavel-clear"),
+        ]
+        for method, url in endpoints:
+            for role_set in refused:
+                with self.subTest(method=method, url=url, roles=role_set):
+                    response = getattr(self.client, method)(
+                        url, {}, format="json", HTTP_X_TEST_ROLES=",".join(role_set),
+                    )
+                    self.assertEqual(response.status_code, 403)
+        request.assert_not_called()
+
+        for role_set in ([roles.GAVEL], [roles.ADMIN, roles.GAVEL]):
+            with self.subTest(roles=role_set):
+                response = self.client.get(
+                    endpoints[0][1], HTTP_X_TEST_ROLES=",".join(role_set),
+                )
+                self.assertEqual(response.status_code, 200)
 
     def test_management_command(self, request):
         request.return_value = gavel_response({"error": "bad token"}, status_code=401)
