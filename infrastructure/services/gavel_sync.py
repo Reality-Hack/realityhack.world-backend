@@ -211,7 +211,12 @@ def sync_event(
 
     The result is Gavel's response plus "skipped_projects": projects that
     weren't sent (e.g. no table assigned), so admins can fix them.
+
+    Invites are never requested on a dry run. Gavel also refuses to send them
+    then; this is a second safeguard.
     """
+    if dry_run:
+        send_invites = False
     payload = build_payload(event)
     body = dict(payload.to_json(), dry_run=dry_run, send_invites=send_invites)
 

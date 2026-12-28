@@ -196,6 +196,26 @@ class GavelSyncTests(EventTestCase):
         })
         self.assertFalse(models.GavelSyncLog.objects.for_event(self.active_event).exists())
 
+    def test_dry_run_never_requests_invites(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event, dry_run=True))
+
+        gavel_sync.sync_event(self.active_event, dry_run=True, send_invites=True)
+
+        body = self.sent_body(request)
+        self.assertEqual((body["dry_run"], body["send_invites"]), (True, False))
+
+    def test_dry_run_endpoint_never_requests_invites(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event, dry_run=True))
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync",
+            {"dry_run": True, "send_invites": True},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.sent_body(request)["send_invites"])
+
     def test_sync_logs_connection_failure(self, request):
         request.side_effect = requests.ConnectionError("unreachable")
 
