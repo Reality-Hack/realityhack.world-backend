@@ -79,10 +79,20 @@ def is_community_hack(team) -> bool:
 
 
 def project_location(table) -> str:
+    """
+    Where judges find the project, e.g. "Stata: 32-124, Table 7 (floor 2)".
+    The building and room are left out when the table has no location, and
+    the floor when it isn't set.
+    """
+    place = f"Table {table.number}"
     location = table.location
-    if location is None:
-        return f"Table {table.number}"
-    return f"{location.get_room_display()}, Table {table.number}"
+    if location is not None:
+        place = f"{location.get_building_display()}: {location.get_room_display()}, {place}"
+    floor = (table.floor or "").strip()
+    if floor:
+        # floor is free text; don't turn "2nd floor" into "floor 2nd floor"
+        place += f" ({floor})" if "floor" in floor.lower() else f" (floor {floor})"
+    return place
 
 
 def project_to_gavel(project: Project) -> dict:
@@ -211,7 +221,12 @@ def sync_event(
 
     The result is Gavel's response plus "skipped_projects": projects that
     weren't sent (e.g. no table assigned), so admins can fix them.
+
+    Invites are never requested on a dry run. Gavel also refuses to send them
+    then; this is a second safeguard.
     """
+    if dry_run:
+        send_invites = False
     payload = build_payload(event)
     body = dict(payload.to_json(), dry_run=dry_run, send_invites=send_invites)
 
