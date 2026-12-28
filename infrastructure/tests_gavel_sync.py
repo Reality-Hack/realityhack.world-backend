@@ -109,7 +109,7 @@ class GavelSyncTests(EventTestCase):
         self.assertEqual(payload.projects, [{
             "external_id": str(self.project.id),
             "name": "Rocket VR",
-            "location": "32-124, Table 7",
+            "location": "Stata: 32-124, Table 7",
             "description": "By Team Rocket",
         }])
         skipped = {p["name"]: p["reason"] for p in payload.skipped_projects}
@@ -117,6 +117,20 @@ class GavelSyncTests(EventTestCase):
             "Floating": "no table assigned",
             "Community": "community hack",
         })
+
+    def test_project_location_format(self, request):
+        cases = [
+            (dict(location=self.location, floor="2"), "Stata: 32-124, Table 12 (floor 2)"),
+            (dict(location=self.location, floor=" 3 "), "Stata: 32-124, Table 12 (floor 3)"),
+            (dict(location=self.location, floor="2nd Floor"), "Stata: 32-124, Table 12 (2nd Floor)"),
+            (dict(location=self.location, floor=""), "Stata: 32-124, Table 12"),
+            (dict(location=None, floor="1"), "Table 12 (floor 1)"),
+            (dict(location=None, floor=None), "Table 12"),
+        ]
+        for fields, expected in cases:
+            with self.subTest(**fields):
+                table = models.Table(number=12, **fields)
+                self.assertEqual(gavel_sync.project_location(table), expected)
 
     def test_payload_contains_active_judges_only(self, request):
         payload = gavel_sync.build_payload(self.active_event)
