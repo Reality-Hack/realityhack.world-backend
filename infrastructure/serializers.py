@@ -1,7 +1,7 @@
 import pycountry
 from django.contrib.auth.models import Group
 from rest_framework import fields, serializers
-from drf_spectacular.utils import extend_schema_field
+from drf_spectacular.utils import PolymorphicProxySerializer, extend_schema_field
 from infrastructure import models, event_context
 from infrastructure.utils.reserved_question_keys import get_reserved_question_keys
 from infrastructure.models import (INDUSTRIES, MENTOR_HELP_REQUEST_TOPICS,
@@ -1328,8 +1328,85 @@ class QueueRsvpEmailsSerializer(serializers.Serializer):
     resend = serializers.BooleanField(default=False)
 
 
+# --- Gavel sync (shapes of Gavel's responses, see gavel/schemas.py) ---
+#
+# These describe what Gavel returns, for the OpenAPI schema and so the backend
+# can check Gavel's responses before passing them on. Fields Gavel adds that
+# aren't listed here are passed through unchecked.
+
+class GavelRecordCountsSerializer(serializers.Serializer):
+    """What one sync did to an event's projects or judges."""
+    created = serializers.IntegerField()
+    updated = serializers.IntegerField()
+    unchanged = serializers.IntegerField()
+    deactivated = serializers.IntegerField()
+    locked = serializers.IntegerField(help_text="Edited by hand in Gavel, so left alone by syncs")
+
+
+class GavelRecordTotalsSerializer(serializers.Serializer):
+    total = serializers.IntegerField()
+    active = serializers.IntegerField()
+    locked = serializers.IntegerField()
+
+
+class GavelEventSummarySerializer(serializers.Serializer):
+    """What Gavel holds for an event."""
+    external_id = serializers.CharField(help_text="The RH.world event ID")
+    name = serializers.CharField()
+    last_synced = serializers.DateTimeField(allow_null=True)
+    projects = GavelRecordTotalsSerializer()
+    judges = GavelRecordTotalsSerializer()
+
+
+class GavelSkippedProjectSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField(allow_null=True)
+    reason = serializers.CharField(help_text='e.g. "no table assigned", "no team", "community hack"')
+
+
+class GavelSyncResultSerializer(serializers.Serializer):
+    dry_run = serializers.BooleanField(help_text="True if nothing was saved")
+    event = GavelEventSummarySerializer()
+    projects = GavelRecordCountsSerializer(required=False)
+    judges = GavelRecordCountsSerializer(required=False)
+    invites_sent = serializers.IntegerField(required=False)
+    invite_error = serializers.CharField(required=False)
+    skipped_projects = GavelSkippedProjectSerializer(
+        many=True, help_text="Added by RH.world: projects that weren't sent to Gavel, and why",
+    )
+
+
+class GavelKindCountsSerializer(serializers.Serializer):
+    projects = serializers.IntegerField()
+    judges = serializers.IntegerField()
+
+
+class GavelClearResultSerializer(serializers.Serializer):
+    event = GavelEventSummarySerializer()
+    deleted = GavelKindCountsSerializer()
+    deactivated = GavelKindCountsSerializer(help_text="Kept but disabled because they have votes")
+
+
+class GavelErrorSerializer(serializers.Serializer):
+    error = serializers.CharField()
+    code = serializers.CharField(
+        required=False, help_text='From Gavel, e.g. "validation_error", "not_found"',
+    )
+    details = serializers.JSONField(required=False, help_text="From Gavel, e.g. per-field problems")
+
+
+@extend_schema_field(PolymorphicProxySerializer(
+    component_name="GavelSyncLogResult",
+    serializers=[GavelSyncResultSerializer, GavelClearResultSerializer],
+    resource_type_field_name=None,
+))
+class GavelSyncLogResultField(serializers.JSONField):
+    """A stored sync or clear result, typed in the schema as either one."""
+
+
 class GavelSyncLogSerializer(serializers.ModelSerializer):
     triggered_by = serializers.SerializerMethodField()
+    result = GavelSyncLogResultField(read_only=True, allow_null=True)
 
     class Meta:
         model = models.GavelSyncLog
@@ -1349,8 +1426,9 @@ class GavelSyncRequestSerializer(serializers.Serializer):
 
 
 class GavelSyncStatusSerializer(serializers.Serializer):
-    # Gavel's event summary, passed through; null if the event has never been synced
-    gavel = serializers.JSONField(allow_null=True)
+    gavel = GavelEventSummarySerializer(
+        allow_null=True, help_text="Null if the event has never been synced to Gavel",
+    )
     history = GavelSyncLogSerializer(many=True)
 
 

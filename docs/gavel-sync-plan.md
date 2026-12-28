@@ -83,27 +83,34 @@ Frontend (/judging-sync page, linked from the side nav)
 
 ## Phase 2 — Typed API and error passthrough (P3, P4)
 
+**Done 2026-12-28 (not yet committed),** on `gavel-sync-phase-2` in the backend and frontend. Backend `tests_gavel_sync`: 24 pass. Frontend: `tsc`, `vitest` (25) and `vite build` pass. Differences from the original plan:
+- Only Gavel 401, 403 and 5xx become a 502. A rejected sync token is a server problem, so it must not reach the frontend as a 401.
+- Only the Gavel types were added to `src/types`. #244 then caught up the rest of the committed types. Checked after rebasing onto #244: the Gavel models, Gavel exports and `endpoints.ts` all match a fresh `gen-types` exactly.
+- `getApiErrorMessage` now reads `{error: "..."}` bodies as well as DRF's. The event middleware and several views use that shape too.
+- `main` briefly didn't build: #245 added `gavelSync` to `routeAccess.test.ts` before the flag existed on `main`. release-12.17.26 (#244) fixed this by bringing over the flag, its use in `capabilities.ts`, and the deploy configs. `fly.toml` sets `VITE_IS_GAVEL_SYNC_ENABLED=true`; `fly.production.toml` doesn't, so production hides the page until it's set there.
+- The sync mutation shares the status query's SWR key, so it's created with `revalidate: false` to stop previews from reloading the status. The page reloads status explicitly after a real sync or clear.
+
 This comes before the later phases so their response changes reach the frontend by regenerating types.
 
 **Backend**
-- [ ] Add DRF serializers matching Gavel's Pydantic response models:
+- [x] Add DRF serializers matching Gavel's Pydantic response models:
   - `GavelRecordCountsSerializer`
   - `GavelRecordTotalsSerializer`
   - `GavelEventSummarySerializer`
   - `GavelSyncResultSerializer`
   - `GavelClearResultSerializer`
-- [ ] Use them in `@extend_schema(responses=…)` and in `GavelSyncStatusSerializer.gavel`. For `GavelSyncLogSerializer.result`, use `@extend_schema_field(PolymorphicProxySerializer(...))` so it generates as a union of the sync and clear results.
-- [ ] Validate Gavel's responses with these serializers in `_gavel_json`, replacing its `isinstance` checks. A response that doesn't match raises a clear `GavelSyncError`.
-- [ ] `GavelSyncError` keeps Gavel's status code and JSON body. `_gavel_error` passes 4xx responses through as `{error, code?, details?, ...}`. Errors from failing to reach Gavel stay 502 or 503.
-- [ ] Declare the error responses in the schema (400, 409, 502, 503).
-- [ ] Use a shorter timeout for the status GET than for sync, so the page fails fast when Gavel is down.
-- [ ] Regenerate `schema.yml`.
+- [x] Use them in `@extend_schema(responses=…)` and in `GavelSyncStatusSerializer.gavel`. For `GavelSyncLogSerializer.result`, use `@extend_schema_field(PolymorphicProxySerializer(...))` so it generates as a union of the sync and clear results.
+- [x] Validate Gavel's responses with these serializers in `_gavel_json`, replacing its `isinstance` checks. A response that doesn't match raises a clear `GavelSyncError`.
+- [x] `GavelSyncError` keeps Gavel's status code and JSON body. `_gavel_error` passes 4xx responses through as `{error, code?, details?, ...}`. Errors from failing to reach Gavel stay 502 or 503.
+- [x] Declare the error responses in the schema (400, 409, 502, 503).
+- [x] Use a shorter timeout for the status GET than for sync, so the page fails fast when Gavel is down.
 
 **Frontend**
-- [ ] Run `pnpm gen-types`. `EventsGavelSyncCreate200` and `EventsGavelClearCreate200` are replaced by named `GavelSyncResult` and `GavelClearResult` types. Those unnamed types were only named after their status code because the backend declared a schema without a name.
-- [ ] Move the page to `useEventsGavelSyncRetrieve`, `useEventsGavelSyncCreate` and `useEventsGavelClearCreate`. After a sync or clear, call `mutate(getEventsGavelSyncRetrieveKey(eventId))` to refresh.
-- [ ] Use `getApiErrorMessage` for toasts.
-- [ ] Delete `src/app/api/gavel.ts`, including the mock and `VITE_GAVEL_SYNC_MOCK`. Remove the mock banner from the page and the flag from the `.env` files.
+- [x] Run `pnpm gen-types`. `EventsGavelSyncCreate200` and `EventsGavelClearCreate200` are replaced by named `GavelSyncResult` and `GavelClearResult` types. Those unnamed types were only named after their status code because the backend declared a schema without a name.
+- [x] Check the generated types are the way to confirm the backend schema is right. `schema.yml` isn't tracked or read by anything; orval reads the live `/schema/spectacular/` endpoint. If a serializer annotation is wrong, drf-spectacular only warns and falls back to an untyped object. So check that `GavelSyncResult`, `GavelClearResult` and the `gavel` and `result` fields come out typed, not `{[key: string]: unknown}`.
+- [x] Move the page to `useEventsGavelSyncRetrieve`, `useEventsGavelSyncCreate` and `useEventsGavelClearCreate`. After a sync or clear, call `mutate(getEventsGavelSyncRetrieveKey(eventId))` to refresh.
+- [x] Use `getApiErrorMessage` for toasts.
+- [x] Delete `src/app/api/gavel.ts`, including the mock and `VITE_GAVEL_SYNC_MOCK`. Remove the mock banner from the page and the flag from the `.env` files.
 
 ## Phase 3 — Access: a `gavel` role and a tile on the admin dashboard (P5)
 
@@ -281,14 +288,14 @@ Do this alongside Phase 1, then keep it current as each phase lands.
 - [x] Use `uv` with `pyproject.toml`, matching how the backend works.
 
 **Backend `README.md` / `.env.example`**
-- [ ] `GAVEL_URL`: use `http://localhost:8080` when Gavel runs on the same machine. A LAN IP goes stale when the network changes, so `GET /gavel-sync` times out after `GAVEL_SYNC_TIMEOUT` and returns a 502.
-- [ ] `GAVEL_SYNC_TOKEN` and `GAVEL_SYNC_TIMEOUT`.
+- [x] `GAVEL_URL`: use `http://localhost:8080` when Gavel runs on the same machine. A LAN IP goes stale when the network changes, so `GET /gavel-sync` times out after `GAVEL_SYNC_TIMEOUT` and returns a 502.
+- [x] `GAVEL_SYNC_TOKEN` and `GAVEL_SYNC_TIMEOUT`.
 - [ ] The `gavel:<EVENT_YEAR>` Keycloak role gives access to the sync endpoints (Phase 3).
 
 **Frontend `README.md` / `.env.example`**
-- [ ] `VITE_IS_GAVEL_SYNC_ENABLED` turns the feature on. Users also need the `gavel` role.
-- [ ] Never put Gavel's URL or token in `VITE_*` variables: Vite builds any referenced `VITE_*` value into the browser bundle. The frontend only talks to the backend. Remove `VITE_GAVEL_URL` and `VITE_GAVEL_SYNC_TOKEN` from `.env.local`.
-- [ ] Remove `VITE_GAVEL_SYNC_MOCK` once Phase 2 deletes the mock.
+- [x] `VITE_IS_GAVEL_SYNC_ENABLED` turns the feature on. Users also need the `gavel` role.
+- [x] Never put Gavel's URL or token in `VITE_*` variables: Vite builds any referenced `VITE_*` value into the browser bundle. The frontend only talks to the backend. Remove `VITE_GAVEL_URL` and `VITE_GAVEL_SYNC_TOKEN` from `.env.local`.
+- [x] Remove `VITE_GAVEL_SYNC_MOCK` once Phase 2 deletes the mock.
 
 ## Decisions
 

@@ -72,6 +72,24 @@ coverage html
 ./runserver
 ```
 
+#### Gavel judging sync
+
+The admin Judging Sync page pushes an event's projects and judges to
+Gavel through this backend (`infrastructure/services/gavel_sync.py`).
+Set these in `.env`:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `GAVEL_URL` | — | Where the backend reaches Gavel. When Gavel runs on the same machine, use `http://localhost:8080`: a LAN IP stops working when your network changes, and requests then time out. |
+| `GAVEL_SYNC_TOKEN` | — | Must match Gavel's `sync_api_token`. If it contains `$`, quote it in shell exports. |
+| `GAVEL_SYNC_TIMEOUT` | `30` | Seconds to wait for a sync or clear. |
+| `GAVEL_STATUS_TIMEOUT` | `5` | Seconds to wait for the status shown when the page loads, so it fails fast when Gavel is down. |
+
+Without `GAVEL_URL` and `GAVEL_SYNC_TOKEN`, the Gavel endpoints return 503.
+Gavel's request errors (400, 404, 409) are passed through with its `code` and
+`details`; other Gavel failures become a 502. See Gavel's `runbook.md` for its
+side of the setup, including the Celery worker that sends invite emails.
+
 ## Deployment (Fly.io)
 
 The backend runs on Fly.io, built from `Dockerfile.fly`:

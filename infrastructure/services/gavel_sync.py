@@ -30,8 +30,12 @@ Sync body:
         "send_invites": false
     }
 
-Gavel's responses are passed through to the frontend unchanged, except that
-sync results also list the projects that were left out and why.
+Gavel's responses are checked against the serializers in
+infrastructure/serializers.py (GavelSyncResultSerializer etc.) and then passed
+through to the frontend unchanged, except that sync results also list the
+projects that were left out and why. Gavel's 4xx errors that describe the
+request (400, 404, 409) are passed through with their status code and body;
+anything else becomes a 502.
 """
 import logging
 from dataclasses import dataclass, field
@@ -39,6 +43,7 @@ from dataclasses import dataclass, field
 import requests
 from django.conf import settings
 
+from infrastructure import serializers
 from infrastructure.models import (
     Attendee,
     Event,
@@ -52,10 +57,25 @@ from infrastructure.models import (
 logger = logging.getLogger(__name__)
 
 
+# Gavel errors about the request itself, passed through to our caller as-is.
+# Others (e.g. 401 for a bad sync token, or a 5xx) are our problem, not the
+# caller's, so they become a 502.
+PASSTHROUGH_STATUSES = {400, 404, 409}
+
+
 class GavelSyncError(Exception):
-    def __init__(self, message, status_code=502):
+    """
+    status_code is what our endpoint responds with. body holds Gavel's JSON
+    error body when it's passed through (e.g. "code" and "details").
+    """
+
+    def __init__(self, message, status_code=502, body: dict | None = None):
         super().__init__(message)
         self.status_code = status_code
+        self.body = body or {}
+
+    def to_response(self) -> dict:
+        return {**self.body, "error": str(self)}
 
 
 @dataclass
@@ -151,7 +171,9 @@ def build_payload(event: Event) -> GavelPayload:
     return payload
 
 
-def _gavel_request(method: str, path: str, json: dict | None = None) -> requests.Response:
+def _gavel_request(
+    method: str, path: str, json: dict | None = None, timeout: int | None = None,
+) -> requests.Response:
     if not settings.GAVEL_URL or not settings.GAVEL_SYNC_TOKEN:
         raise GavelSyncError(
             "Gavel sync isn't configured (GAVEL_URL and GAVEL_SYNC_TOKEN)", status_code=503
@@ -162,7 +184,7 @@ def _gavel_request(method: str, path: str, json: dict | None = None) -> requests
             f"{settings.GAVEL_URL.rstrip('/')}{path}",
             json=json,
             headers={"Authorization": f"Bearer {settings.GAVEL_SYNC_TOKEN}"},
-            timeout=settings.GAVEL_SYNC_TIMEOUT,
+            timeout=timeout or settings.GAVEL_SYNC_TIMEOUT,
         )
     except requests.RequestException as e:
         raise GavelSyncError(f"Couldn't reach Gavel: {e}")
@@ -175,11 +197,23 @@ def _gavel_json(response: requests.Response) -> dict:
         body = None
     if not response.ok:
         message = body.get("error") if isinstance(body, dict) else None
-        raise GavelSyncError(
-            f"Gavel returned {response.status_code}: {message or response.text[:500]}"
-        )
+        error = f"Gavel returned {response.status_code}: {message or response.text[:500]}"
+        if response.status_code in PASSTHROUGH_STATUSES and isinstance(body, dict):
+            raise GavelSyncError(error, status_code=response.status_code, body=body)
+        raise GavelSyncError(error)
     if not isinstance(body, dict):
         raise GavelSyncError("Gavel returned a response that isn't a JSON object")
+    return body
+
+
+def _check(serializer_class, body: dict) -> dict:
+    """
+    Raise a GavelSyncError (502) if Gavel's response doesn't have the expected
+    shape. Returns the body unchanged; extra fields are allowed through.
+    """
+    checked = serializer_class(data=body)
+    if not checked.is_valid():
+        raise GavelSyncError(f"Gavel returned an unexpected response: {checked.errors}")
     return body
 
 
@@ -202,10 +236,12 @@ def _logged(event, action, triggered_by, call) -> dict:
 
 def get_event_summary(event: Event) -> dict | None:
     """What Gavel currently holds for the event, or None if it's never been synced."""
-    response = _gavel_request("GET", f"/api/events/{event.id}")
+    response = _gavel_request(
+        "GET", f"/api/events/{event.id}", timeout=settings.GAVEL_STATUS_TIMEOUT,
+    )
     if response.status_code == 404:
         return None
-    return _gavel_json(response)
+    return _check(serializers.GavelEventSummarySerializer, _gavel_json(response))
 
 
 def sync_event(
@@ -233,7 +269,7 @@ def sync_event(
     def call():
         result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/sync", body))
         result["skipped_projects"] = payload.skipped_projects
-        return result
+        return _check(serializers.GavelSyncResultSerializer, result)
 
     if dry_run:
         return call()
@@ -243,6 +279,7 @@ def sync_event(
 def clear_event(event: Event, triggered_by: Attendee | None = None) -> dict:
     """Remove the event's projects and judges from Gavel (it disables anything voted on)."""
     def call():
-        return _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/clear"))
+        result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/clear"))
+        return _check(serializers.GavelClearResultSerializer, result)
 
     return _logged(event, GavelSyncLog.Action.CLEAR, triggered_by, call)

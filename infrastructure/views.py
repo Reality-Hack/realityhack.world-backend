@@ -43,8 +43,11 @@ from infrastructure.models import (Application,
                                    ParticipationClass, ParticipationRole)
 from infrastructure.serializers import (ApplicationSerializer,
                                         ApplicationWeeklyStatsSerializer,
+                                        GavelClearResultSerializer,
+                                        GavelErrorSerializer,
                                         GavelSyncLogSerializer,
                                         GavelSyncRequestSerializer,
+                                        GavelSyncResultSerializer,
                                         GavelSyncStatusSerializer,
                                         ApplicationDetailSerializer,
                                         ApplicationQuestionSerializer,
@@ -1556,18 +1559,26 @@ def _requesting_attendee(request):
 
 
 def _gavel_error(error):
-    return Response({"error": str(error)}, status=error.status_code)
+    return Response(error.to_response(), status=error.status_code)
+
+
+# Errors from the Gavel endpoints. 400, 404 and 409 come from Gavel and are
+# passed through with its "code" and "details"; 502 means Gavel was unreachable
+# or misbehaved, 503 that sync isn't configured.
+GAVEL_ERROR_RESPONSES = {
+    status_code: GavelErrorSerializer for status_code in (400, 404, 409, 502, 503)
+}
 
 
 @extend_schema(
     methods=['GET'],
-    responses={200: GavelSyncStatusSerializer},
+    responses={200: GavelSyncStatusSerializer, 502: GavelErrorSerializer, 503: GavelErrorSerializer},
     description="What's currently in Gavel for the event, plus the history of syncs and clears",
 )
 @extend_schema(
     methods=['POST'],
     request=GavelSyncRequestSerializer,
-    responses={200: OpenApiTypes.OBJECT},
+    responses={200: GavelSyncResultSerializer, **GAVEL_ERROR_RESPONSES},
     description=(
         "Push the event's projects and judges to Gavel. With dry_run, returns what "
         "would change without changing anything. Returns Gavel's sync result."
@@ -1599,7 +1610,7 @@ def gavel_sync_view(request, event_id):
 @extend_schema(
     methods=['POST'],
     request=None,
-    responses={200: OpenApiTypes.OBJECT},
+    responses={200: GavelClearResultSerializer, **GAVEL_ERROR_RESPONSES},
     description=(
         "Remove the event's projects and judges from Gavel. Records that already have "
         "votes are disabled instead of deleted. Returns Gavel's clear result."

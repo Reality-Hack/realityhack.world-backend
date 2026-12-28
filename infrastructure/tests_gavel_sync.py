@@ -320,6 +320,90 @@ class GavelSyncTests(EventTestCase):
         self.assertEqual(response.status_code, 502)
         self.assertIn("unreachable", response.json()["error"])
 
+    def test_gavel_request_errors_are_passed_through(self, request):
+        details = [{"loc": ["judges", 0, "name"], "msg": "String should have at least 1 character"}]
+        request.return_value = gavel_response({
+            "error": "Invalid sync request: judges.0.name: String should have at least 1 character",
+            "code": "validation_error",
+            "details": details,
+        }, status_code=400)
+
+        response = self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data["code"], "validation_error")
+        self.assertEqual(data["details"], details)
+        self.assertIn("judges.0.name", data["error"])
+
+    def test_gavel_not_found_and_conflict_are_passed_through(self, request):
+        request.return_value = gavel_response(
+            {"error": "Event not found", "code": "not_found"}, status_code=404,
+        )
+        response = self.client.post(f"/events/{self.active_event.id}/gavel-clear")
+        self.assertEqual((response.status_code, response.json()["code"]), (404, "not_found"))
+
+        request.return_value = gavel_response(
+            {"error": "Conflicting concurrent sync; please retry", "code": "concurrent_sync"},
+            status_code=409,
+        )
+        response = self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
+        self.assertEqual((response.status_code, response.json()["code"]), (409, "concurrent_sync"))
+
+    def test_other_gavel_errors_become_bad_gateway(self, request):
+        # a rejected sync token is a server misconfiguration, not the caller's
+        # auth failing, so it must not reach the frontend as a 401
+        for status_code in (401, 403, 500):
+            with self.subTest(status_code=status_code):
+                request.return_value = gavel_response({"error": "nope"}, status_code=status_code)
+
+                response = self.client.post(
+                    f"/events/{self.active_event.id}/gavel-sync", {}, format="json",
+                )
+
+                self.assertEqual(response.status_code, 502)
+                self.assertNotIn("code", response.json())
+                self.assertIn(f"Gavel returned {status_code}", response.json()["error"])
+
+    def test_unexpected_gavel_response_is_rejected_and_logged(self, request):
+        result = sync_result(self.active_event)
+        del result["event"]
+        request.return_value = gavel_response(result)
+
+        response = self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("unexpected response", response.json()["error"])
+        log = models.GavelSyncLog.objects.for_event(self.active_event).get()
+        self.assertEqual(log.status, models.GavelSyncLog.Status.ERROR)
+
+    def test_status_rejects_unexpected_summary(self, request):
+        request.return_value = gavel_response({"external_id": str(self.active_event.id)})
+
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("unexpected response", response.json()["error"])
+
+    def test_extra_gavel_fields_are_passed_through(self, request):
+        # lets Gavel add fields (e.g. per-record changes) before the backend
+        # serializers know about them
+        request.return_value = gavel_response(dict(sync_result(self.active_event), changes={"projects": []}))
+
+        result = gavel_sync.sync_event(self.active_event)
+
+        self.assertEqual(result["changes"], {"projects": []})
+
+    @override_settings(GAVEL_SYNC_TIMEOUT=30, GAVEL_STATUS_TIMEOUT=5)
+    def test_status_uses_shorter_timeout(self, request):
+        request.return_value = gavel_response(gavel_summary(self.active_event))
+        gavel_sync.get_event_summary(self.active_event)
+        self.assertEqual(request.call_args.kwargs["timeout"], 5)
+
+        request.return_value = gavel_response(sync_result(self.active_event))
+        gavel_sync.sync_event(self.active_event)
+        self.assertEqual(request.call_args.kwargs["timeout"], 30)
+
     def test_management_command(self, request):
         request.return_value = gavel_response({"error": "bad token"}, status_code=401)
 
