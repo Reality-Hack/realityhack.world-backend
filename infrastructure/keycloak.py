@@ -41,6 +41,10 @@ class KeycloakRoles(object):
     SPONSOR = f"sponsor:{EVENT_YEAR}"
     GUARDIAN = f"guardian:{EVENT_YEAR}"
     MEDIA = f"media:{EVENT_YEAR}"
+    # Gavel judging sync (pushing projects and judges to Gavel, clearing them,
+    # emailing judges). Granted on purpose to the few people who run judging;
+    # admin alone doesn't include it.
+    GAVEL = f"gavel:{EVENT_YEAR}"
 
 
 class KeycloakClient:
