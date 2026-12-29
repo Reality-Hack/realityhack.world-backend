@@ -27,8 +27,13 @@ Sync body:
              "description": "..."}
         ],
         "dry_run": false,
-        "send_invites": false
+        "send_invites": false,
+        "allow_deactivate": {"projects": ["<project uuid>"], "judges": []}
     }
+
+Gavel refuses (409, "deactivation_confirmation_required") a sync that would
+deactivate more than its limit unless each record is in allow_deactivate, and
+once judging has started it doesn't deactivate anything.
 
 Gavel's responses are checked against the serializers in
 infrastructure/serializers.py (GavelSyncResultSerializer etc.) and then passed
@@ -192,6 +197,7 @@ RECORD_STATUSES = {
     "unchanged": "synced",
     "locked": "locked",
     "deactivated": "removed",
+    "deactivation_blocked": "deactivation_blocked",
 }
 
 
@@ -363,6 +369,13 @@ def _logged(event, action, triggered_by, call) -> dict:
     return result
 
 
+def gavel_admin_url() -> str | None:
+    """Gavel's admin page as browsers reach it, if GAVEL_PUBLIC_URL is set."""
+    if not settings.GAVEL_PUBLIC_URL:
+        return None
+    return f"{settings.GAVEL_PUBLIC_URL.rstrip('/')}/admin/"
+
+
 def get_event_summary(event: Event) -> dict | None:
     """What Gavel currently holds for the event, or None if it's never been synced."""
     response = _gavel_request(
@@ -378,6 +391,7 @@ def sync_event(
     triggered_by: Attendee | None = None,
     dry_run: bool = False,
     send_invites: bool = False,
+    allow_deactivate: dict | None = None,
 ) -> dict:
     """
     Push all of the event's judgeable projects and judges to Gavel. With
@@ -390,11 +404,17 @@ def sync_event(
 
     Invites are never requested on a dry run. Gavel also refuses to send them
     then; this is a second safeguard.
+
+    allow_deactivate ({"projects": [...], "judges": [...]}, external_ids)
+    approves deactivations over Gavel's limit. Without it, such a sync fails
+    with a 409 listing them, which is logged like any other failure.
     """
     if dry_run:
         send_invites = False
     payload = build_payload(event)
     body = dict(payload.to_json(), dry_run=dry_run, send_invites=send_invites)
+    if allow_deactivate:
+        body["allow_deactivate"] = allow_deactivate
 
     def call():
         result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/sync", body))

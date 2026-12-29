@@ -29,13 +29,17 @@ def gavel_summary(event):
         "external_id": str(event.id),
         "name": event.name,
         "last_synced": "2026-12-05T12:00:00Z",
+        "judging_started": False,
         "projects": totals,
         "judges": totals,
     }
 
 
 def sync_result(event, dry_run=False):
-    counts = {"created": 1, "updated": 0, "unchanged": 0, "deactivated": 0, "locked": 0}
+    counts = {
+        "created": 1, "updated": 0, "unchanged": 0, "deactivated": 0,
+        "deactivation_blocked": 0, "locked": 0,
+    }
     return {
         "dry_run": dry_run,
         "event": gavel_summary(event),
@@ -279,7 +283,7 @@ class GavelSyncTests(EventTestCase):
         response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"gavel": None, "history": []})
+        self.assertEqual(response.json(), {"gavel": None, "gavel_admin_url": None, "history": []})
         self.assertEqual(request.call_args.args, ("GET", self.event_url))
 
     def test_sync_status_and_history_endpoints(self, request):
@@ -305,6 +309,7 @@ class GavelSyncTests(EventTestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["gavel"], gavel_summary(self.active_event))
+        self.assertIsNone(data["gavel_admin_url"])
         self.assertEqual(
             [(entry["action"], entry["status"]) for entry in data["history"]],
             [("clear", "error"), ("sync", "success")],
@@ -352,6 +357,53 @@ class GavelSyncTests(EventTestCase):
         )
         response = self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
         self.assertEqual((response.status_code, response.json()["code"]), (409, "concurrent_sync"))
+
+    def test_allow_deactivate_is_passed_to_gavel(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event))
+        allow = {"projects": [str(self.project.id)], "judges": []}
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync", {"allow_deactivate": allow},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sent_body(request)["allow_deactivate"], allow)
+
+        # left out when not given, so Gavel applies its own default
+        self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
+        self.assertNotIn("allow_deactivate", self.sent_body(request))
+
+    def test_deactivation_confirmation_is_passed_through_and_logged(self, request):
+        gavel_body = {
+            "error": "Sync would deactivate 7 projects (limit 5)",
+            "code": "deactivation_confirmation_required",
+            "limit": 5,
+            "deactivations": {
+                "projects": [{"external_id": str(self.project.id), "name": "Rocket VR"}],
+                "judges": [],
+            },
+        }
+        request.return_value = gavel_response(gavel_body, status_code=409)
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync", {}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        data = response.json()
+        self.assertEqual(data["code"], "deactivation_confirmation_required")
+        self.assertEqual(data["deactivations"], gavel_body["deactivations"])
+        self.assertEqual(data["limit"], 5)
+        log = models.GavelSyncLog.objects.for_event(self.active_event).get()
+        self.assertEqual(log.status, models.GavelSyncLog.Status.ERROR)
+        self.assertIn("Sync would deactivate 7 projects (limit 5)", log.error)
+
+    @override_settings(GAVEL_PUBLIC_URL="https://judging.example.com/")
+    def test_status_includes_gavel_admin_url(self, request):
+        request.return_value = gavel_response(gavel_summary(self.active_event))
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+        self.assertEqual(response.json()["gavel_admin_url"], "https://judging.example.com/admin/")
 
     def test_other_gavel_errors_become_bad_gateway(self, request):
         # a rejected sync token is a server misconfiguration, not the caller's
@@ -475,6 +527,7 @@ class GavelSyncTests(EventTestCase):
         for action, status in [
             ("created", "new"), ("updated", "changed"), ("reactivated", "changed"),
             ("unchanged", "synced"), ("locked", "locked"), ("deactivated", "removed"),
+            ("deactivation_blocked", "deactivation_blocked"),
         ]:
             with self.subTest(action=action):
                 request.return_value = gavel_response(dict(
@@ -555,6 +608,35 @@ class GavelSyncTests(EventTestCase):
                     endpoints[0][1], HTTP_X_TEST_ROLES=",".join(role_set),
                 )
                 self.assertEqual(response.status_code, 200)
+
+    def test_management_command_approves_previewed_deactivations(self, request):
+        preview = dict(sync_result(self.active_event, dry_run=True), changes={
+            "projects": [self.change(self.project.id, "deactivated", "Rocket VR", missing=True)],
+            "judges": [self.change(self.judge.id, "unchanged", "Ada Lovelace")],
+        })
+        request.side_effect = [gavel_response(preview), gavel_response(sync_result(self.active_event))]
+
+        call_command(
+            "sync_gavel", "--event", str(self.active_event.id), "--allow-deactivations",
+            stdout=MagicMock(), stderr=MagicMock(),
+        )
+
+        dry_run_body, sync_body = [c.kwargs["json"] for c in request.call_args_list]
+        self.assertTrue(dry_run_body["dry_run"])
+        self.assertFalse(sync_body["dry_run"])
+        self.assertEqual(
+            sync_body["allow_deactivate"], {"projects": [str(self.project.id)], "judges": []},
+        )
+
+    def test_management_command_lists_deactivations_needing_approval(self, request):
+        request.return_value = gavel_response({
+            "error": "Sync would deactivate 7 projects (limit 5)",
+            "code": "deactivation_confirmation_required",
+            "deactivations": {"projects": [{"external_id": "p-1", "name": "Rocket VR"}]},
+        }, status_code=409)
+
+        with self.assertRaisesMessage(CommandError, "projects: Rocket VR (p-1)"):
+            call_command("sync_gavel", "--event", str(self.active_event.id))
 
     def test_management_command(self, request):
         request.return_value = gavel_response({"error": "bad token"}, status_code=401)

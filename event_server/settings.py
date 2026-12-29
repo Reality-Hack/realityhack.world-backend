@@ -41,6 +41,9 @@ GAVEL_SYNC_TOKEN = env("GAVEL_SYNC_TOKEN", default="")
 GAVEL_SYNC_TIMEOUT = env.int("GAVEL_SYNC_TIMEOUT", default=30)
 # shorter, so the Judging Sync page fails fast when Gavel is down
 GAVEL_STATUS_TIMEOUT = env.int("GAVEL_STATUS_TIMEOUT", default=5)
+# Gavel's address as browsers reach it, for links to its admin page. GAVEL_URL
+# is how the backend reaches it, which may be localhost or a private address.
+GAVEL_PUBLIC_URL = env("GAVEL_PUBLIC_URL", default="")
 
 CORS_ALLOWED_ORIGINS = [
     FRONTEND_DOMAIN,

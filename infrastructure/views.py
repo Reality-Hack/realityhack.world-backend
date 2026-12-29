@@ -1581,7 +1581,9 @@ GAVEL_ERROR_RESPONSES = {
     responses={200: GavelSyncResultSerializer, **GAVEL_ERROR_RESPONSES},
     description=(
         "Push the event's projects and judges to Gavel. With dry_run, returns what "
-        "would change without changing anything. Returns Gavel's sync result."
+        "would change without changing anything. Returns Gavel's sync result. "
+        "A 409 with code deactivation_confirmation_required lists records the sync "
+        "would deactivate; approve them in allow_deactivate and retry."
     ),
 )
 @api_view(['GET', 'POST'])
@@ -1594,7 +1596,11 @@ def gavel_sync_view(request, event_id):
             summary = gavel_sync.get_event_summary(event)
         except gavel_sync.GavelSyncError as e:
             return _gavel_error(e)
-        return Response(GavelSyncStatusSerializer({"gavel": summary, "history": history}).data)
+        return Response(GavelSyncStatusSerializer({
+            "gavel": summary,
+            "gavel_admin_url": gavel_sync.gavel_admin_url(),
+            "history": history,
+        }).data)
 
     options = GavelSyncRequestSerializer(data=request.data)
     options.is_valid(raise_exception=True)

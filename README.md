@@ -84,6 +84,7 @@ Set these in `.env`:
 | `GAVEL_SYNC_TOKEN` | — | Must match Gavel's `sync_api_token`. If it contains `$`, quote it in shell exports. |
 | `GAVEL_SYNC_TIMEOUT` | `30` | Seconds to wait for a sync or clear. |
 | `GAVEL_STATUS_TIMEOUT` | `5` | Seconds to wait for the status shown when the page loads, so it fails fast when Gavel is down. |
+| `GAVEL_PUBLIC_URL` | — | Gavel's address as browsers reach it, for links to its admin page. Optional; without it the page shows no links. |
 
 The Gavel endpoints need the `gavel` Keycloak client role
 (`gavel:<EVENT_YEAR>`, `KeycloakRoles.GAVEL`). Admin alone doesn't include it,
@@ -99,6 +100,13 @@ Sync results include `records`: Gavel's per-record `changes`, joined with
 RH.world projects, teams and attendees (`build_records`). Deploy Gavel first.
 A Gavel without per-record changes still works, but the response then has no
 `records`, and the page falls back to listing only the skipped projects.
+
+Gavel guards deactivations (see its `runbook.md`). Before judging starts, a sync
+that would disable more than `sync_max_deactivations` records needs each one
+approved in `allow_deactivate`, or it gets a 409
+(`deactivation_confirmation_required`). The page approves what its preview
+showed. `manage.py sync_gavel --allow-deactivations` approves what a dry run
+reports. Once judging has started, syncs don't disable anything.
 
 ## Deployment (Fly.io)
 

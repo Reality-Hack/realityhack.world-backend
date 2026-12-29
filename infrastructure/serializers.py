@@ -1340,6 +1340,9 @@ class GavelRecordCountsSerializer(serializers.Serializer):
     updated = serializers.IntegerField()
     unchanged = serializers.IntegerField()
     deactivated = serializers.IntegerField()
+    deactivation_blocked = serializers.IntegerField(
+        help_text="No longer sent, but left active because judging has started",
+    )
     locked = serializers.IntegerField(help_text="Edited by hand in Gavel, so left alone by syncs")
 
 
@@ -1354,6 +1357,9 @@ class GavelEventSummarySerializer(serializers.Serializer):
     external_id = serializers.CharField(help_text="The RH.world event ID")
     name = serializers.CharField()
     last_synced = serializers.DateTimeField(allow_null=True)
+    judging_started = serializers.BooleanField(
+        help_text="A judge has voted, so syncs no longer deactivate anything",
+    )
     projects = GavelRecordTotalsSerializer()
     judges = GavelRecordTotalsSerializer()
 
@@ -1375,7 +1381,10 @@ class GavelFieldChangeSerializer(serializers.Serializer):
         return fields
 
 
-GAVEL_RECORD_ACTIONS = ["created", "updated", "reactivated", "unchanged", "locked", "deactivated"]
+GAVEL_RECORD_ACTIONS = [
+    "created", "updated", "reactivated", "unchanged", "locked", "deactivated",
+    "deactivation_blocked",
+]
 
 
 class GavelRecordChangeSerializer(serializers.Serializer):
@@ -1401,6 +1410,10 @@ GAVEL_RECORD_STATUSES = [
     ("synced", "In Gavel and up to date"),
     ("locked", "Edited in Gavel, so syncs leave it alone"),
     ("removed", "In Gavel but no longer sent, so it's deactivated"),
+    (
+        "deactivation_blocked",
+        "In Gavel but no longer sent, and left active because judging has started",
+    ),
     ("skipped", "Not sent to Gavel, see skipped_reason"),
 ]
 
@@ -1471,12 +1484,33 @@ class GavelClearResultSerializer(serializers.Serializer):
     deactivated = GavelKindCountsSerializer(help_text="Kept but disabled because they have votes")
 
 
+class GavelDeactivationSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField(allow_blank=True)
+
+
+class GavelDeactivationsSerializer(serializers.Serializer):
+    projects = GavelDeactivationSerializer(many=True, required=False)
+    judges = GavelDeactivationSerializer(many=True, required=False)
+
+
 class GavelErrorSerializer(serializers.Serializer):
     error = serializers.CharField()
     code = serializers.CharField(
-        required=False, help_text='From Gavel, e.g. "validation_error", "not_found"',
+        required=False,
+        help_text='From Gavel, e.g. "validation_error", "not_found", '
+        '"deactivation_confirmation_required"',
     )
     details = serializers.JSONField(required=False, help_text="From Gavel, e.g. per-field problems")
+    limit = serializers.IntegerField(
+        required=False,
+        help_text="With deactivation_confirmation_required: deactivations allowed without approval",
+    )
+    deactivations = GavelDeactivationsSerializer(
+        required=False,
+        help_text="With deactivation_confirmation_required: every record the sync would "
+        "deactivate. Approve them in allow_deactivate and retry",
+    )
 
 
 @extend_schema_field(PolymorphicProxySerializer(
@@ -1504,14 +1538,33 @@ class GavelSyncLogSerializer(serializers.ModelSerializer):
         return f"{attendee.first_name} {attendee.last_name}".strip() or attendee.email
 
 
+class GavelAllowDeactivateSerializer(serializers.Serializer):
+    projects = serializers.ListField(
+        child=serializers.CharField(max_length=64), default=list,
+        help_text="external_ids of projects approved for deactivation",
+    )
+    judges = serializers.ListField(
+        child=serializers.CharField(max_length=64), default=list,
+        help_text="external_ids of judges approved for deactivation",
+    )
+
+
 class GavelSyncRequestSerializer(serializers.Serializer):
     dry_run = serializers.BooleanField(default=False)
     send_invites = serializers.BooleanField(default=False)
+    allow_deactivate = GavelAllowDeactivateSerializer(
+        required=False,
+        help_text="Needed when a sync would deactivate more than Gavel's limit "
+        "(sync_max_deactivations): every record it deactivates must be listed",
+    )
 
 
 class GavelSyncStatusSerializer(serializers.Serializer):
     gavel = GavelEventSummarySerializer(
         allow_null=True, help_text="Null if the event has never been synced to Gavel",
+    )
+    gavel_admin_url = serializers.CharField(
+        allow_null=True, help_text="Gavel's admin page, or null if GAVEL_PUBLIC_URL isn't set",
     )
     history = GavelSyncLogSerializer(many=True)
 

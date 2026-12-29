@@ -205,10 +205,10 @@ Rules:
 - **After judging starts**, sync never deactivates anything. Creates and updates still apply, so adding a late judge or fixing a table still works. Records that would have been deactivated are reported, and an organizer disables them by hand in Gavel's admin. Doing it there also locks them.
 
 **Gavel**
-- [ ] Add `Event.judging_started()`. It's true once any `Decision` exists for one of the event's judges. After Phase 7, it's also true once the event has been opened.
-- [ ] Add a setting `sync_max_deactivations`, a fixed count with a default of 5.
-- [ ] After judging starts, `_upsert` skips deactivation. Those records get `action: "deactivation_blocked"` in `changes` and add to a new `deactivation_blocked` count. The sync itself succeeds.
-- [ ] Before judging starts, if the sync would deactivate more than `sync_max_deactivations` records and they aren't all listed in the new `SyncRequest.allow_deactivate: {projects: list[str], judges: list[str]}`, roll back and return:
+- [x] Add `Event.judging_started()`. It's true once any `Decision` exists for one of the event's judges. After Phase 7, it's also true once the event has been opened.
+- [x] Add a setting `sync_max_deactivations`, a fixed count with a default of 5.
+- [x] After judging starts, `_upsert` skips deactivation. Those records get `action: "deactivation_blocked"` in `changes` and add to a new `deactivation_blocked` count. The sync itself succeeds.
+- [x] Before judging starts, if the sync would deactivate more than `sync_max_deactivations` records and they aren't all listed in the new `SyncRequest.allow_deactivate: {projects: list[str], judges: list[str]}`, roll back and return:
   ```json
   HTTP 409
   {
@@ -218,8 +218,8 @@ Rules:
   }
   ```
   A specific list is used instead of `force: true` so a change in data between preview and apply can't widen what gets deactivated.
-- [ ] Dry runs return the same `changes`, including blocked deactivations, plus `judging_started` in the event summary.
-- [ ] Tests:
+- [x] Dry runs return the same `changes`, including blocked deactivations, plus `judging_started` in the event summary.
+- [x] Tests:
   - under the limit, no approval is needed
   - over the limit, the sync gets a 409
   - an approved list lets the sync through
@@ -227,14 +227,22 @@ Rules:
   - after the first vote, nothing is deactivated, creates and updates still apply, and blocked records are reported
 
 **Backend**
-- [ ] Add `allow_deactivate` to `GavelSyncRequestSerializer` and pass it through.
-- [ ] Add a `deactivation_blocked` record status (in Gavel but no longer sent, and judging has started).
-- [ ] Log 409s in `GavelSyncLog` as an error with the details.
-- [ ] Add a `GAVEL_PUBLIC_URL` setting, the address of Gavel that browsers can reach, and return `gavel_admin_url` in the status response. `GAVEL_URL` is the address the backend uses, which may be `localhost`. The public URL isn't secret, but keep it on the backend so the frontend has no `VITE_GAVEL_*` variables.
+- [x] Add `allow_deactivate` to `GavelSyncRequestSerializer` and pass it through.
+- [x] Add a `deactivation_blocked` record status (in Gavel but no longer sent, and judging has started).
+- [x] Log 409s in `GavelSyncLog` as an error with the details.
+- [x] Add a `GAVEL_PUBLIC_URL` setting, the address of Gavel that browsers can reach, and return `gavel_admin_url` in the status response. `GAVEL_URL` is the address the backend uses, which may be `localhost`. The public URL isn't secret, but keep it on the backend so the frontend has no `VITE_GAVEL_*` variables.
 
 **Frontend**
-- [ ] Before judging starts: the preview marks `removed` rows. **Apply these changes** sends their IDs as `allow_deactivate`. On a 409, show a confirmation modal listing the records. Confirming retries with those IDs.
-- [ ] After judging starts: a banner says "Judging has started, so sync won't disable anything". `deactivation_blocked` rows say "disable in Gavel's admin if this should be removed", with a link to `gavel_admin_url`.
+- [x] Before judging starts: the preview marks `removed` rows. **Apply these changes** sends their IDs as `allow_deactivate`. On a 409, show a confirmation modal listing the records. Confirming retries with those IDs.
+- [x] After judging starts: a banner says "Judging has started, so sync won't disable anything". `deactivation_blocked` rows say "disable in Gavel's admin if this should be removed", with a link to `gavel_admin_url`.
+
+Notes from implementing it:
+- The limit counts projects and judges together. Records that are already inactive or locked don't count.
+- The 409 also returns `limit`. Approvals only matter over the limit, and dry runs are never refused.
+- Gavel's 409 already went through `_logged`, so it's stored as an error with Gavel's message (for example "Sync would deactivate 7 projects (limit 5)").
+- The frontend always sends the preview's `removed` IDs as `allow_deactivate`. The confirmation dialog only appears if Gavel reports more than that.
+- `manage.py sync_gavel --allow-deactivations` approves what a dry run reports. Without the flag, the 409 lists the records.
+- Gavel needs deploying first: the backend now requires `judging_started` and `deactivation_blocked` in Gavel's responses.
 
 ## Phase 6 — Invite tracking (P8)
 
