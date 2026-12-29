@@ -49,6 +49,8 @@ from infrastructure.serializers import (ApplicationSerializer,
                                         GavelSyncRequestSerializer,
                                         GavelSyncResultSerializer,
                                         GavelInviteRequestSerializer,
+                                        GavelEventStateRequestSerializer,
+                                        GavelEventSummarySerializer,
                                         GavelInviteResultSerializer,
                                         GavelSyncStatusSerializer,
                                         ApplicationDetailSerializer,
@@ -1632,6 +1634,28 @@ def gavel_invites_view(request, event_id):
     body.is_valid(raise_exception=True)
     try:
         result = gavel_sync.send_invites(event, body.validated_data)
+    except gavel_sync.GavelSyncError as e:
+        return _gavel_error(e)
+    return Response(result)
+
+
+@extend_schema(
+    request=GavelEventStateRequestSerializer,
+    responses={200: GavelEventSummarySerializer, **GAVEL_ERROR_RESPONSES},
+    description=(
+        "Open or close judging for the event in Gavel, or archive it. New events start "
+        "closed. Archiving closes judging and stops the event's login links working. "
+        "A 409 with code event_archived means it has to be unarchived first."
+    ),
+)
+@api_view(['POST'])
+@keycloak_roles([KeycloakRoles.GAVEL])
+def gavel_state_view(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    body = GavelEventStateRequestSerializer(data=request.data)
+    body.is_valid(raise_exception=True)
+    try:
+        result = gavel_sync.set_event_state(event, body.validated_data)
     except gavel_sync.GavelSyncError as e:
         return _gavel_error(e)
     return Response(result)

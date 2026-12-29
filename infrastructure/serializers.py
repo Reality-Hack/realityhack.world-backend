@@ -1378,8 +1378,11 @@ class GavelEventSummarySerializer(serializers.Serializer):
     name = serializers.CharField()
     last_synced = serializers.DateTimeField(allow_null=True)
     judging_started = serializers.BooleanField(
-        help_text="A judge has voted, so syncs no longer deactivate anything",
+        help_text="Judging has been opened or a judge has voted, so syncs no longer "
+        "deactivate anything",
     )
+    closed = serializers.BooleanField(help_text="Judging is closed (new events start closed)")
+    archived = serializers.BooleanField(help_text="Login links no longer work")
     projects = GavelRecordTotalsSerializer()
     judges = GavelRecordTotalsSerializer()
     invites = GavelInviteCountsSerializer()
@@ -1644,6 +1647,23 @@ class GavelInviteResultSerializer(serializers.Serializer):
         allow_null=True, help_text="Set if the invites couldn't be queued",
     )
     event = GavelEventSummarySerializer()
+
+
+class GavelEventStateRequestSerializer(serializers.Serializer):
+    """
+    {"closed": false} opens judging and {"closed": true} closes it.
+    {"archived": true} archives the event: judging closes and login links stop
+    working. {"archived": false} unarchives it, leaving judging closed.
+    """
+    closed = serializers.BooleanField(required=False)
+    archived = serializers.BooleanField(required=False)
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError('Give "closed", "archived" or both.')
+        if attrs.get("archived") and attrs.get("closed") is False:
+            raise serializers.ValidationError("An archived event can't be open.")
+        return attrs
 
 
 class GavelSyncStatusSerializer(serializers.Serializer):

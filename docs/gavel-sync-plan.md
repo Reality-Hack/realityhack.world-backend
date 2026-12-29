@@ -291,18 +291,26 @@ Notes from implementing it:
 Independent of Phases 4–6.
 
 **Gavel**
-- [ ] Add `Event.closed` and `Event.archived`. Archiving is always done by hand, never automatically when a new event is synced.
-- [ ] `requires_open`, `index` and `vote` check the judge's own event. Judges with no event keep using the global setting.
-- [ ] `login` refuses judges whose event is archived and shows a clear message.
-- [ ] Add per-event open, close and archive controls to the admin Events panel.
-- [ ] API: `POST /api/events/<id>/state` with a Pydantic body `{closed?, archived?}`. The event summary includes both flags.
-- [ ] Tests:
+- [x] Add `Event.closed` and `Event.archived`. Archiving is always done by hand, never automatically when a new event is synced.
+- [x] `requires_open`, `index` and `vote` check the judge's own event. Judges with no event keep using the global setting.
+- [x] `login` refuses judges whose event is archived and shows a clear message.
+- [x] Add per-event open, close and archive controls to the admin Events panel.
+- [x] API: `POST /api/events/<id>/state` with a Pydantic body `{closed?, archived?}`. The event summary includes both flags.
+- [x] Tests:
   - closing one event doesn't affect another
   - an archived event's links can't log in
   - judges with no event follow the global setting
 
 **Backend / Frontend**
-- [ ] Pass the endpoint through, gated by the gavel role (`@keycloak_roles([KeycloakRoles.GAVEL])`). Show the state on the sync page with Open, Close and Archive buttons.
+- [x] Pass the endpoint through, gated by the gavel role (`@keycloak_roles([KeycloakRoles.GAVEL])`). Show the state on the sync page with Open, Close and Archive buttons.
+
+Notes from implementing it:
+- **New events start closed,** so judges with early links can't vote until an organizer opens judging. The migration leaves existing events open, so nothing changes for them at deploy.
+- **The global "Closed" setting still closes every event.** Judges with no event follow it alone.
+- **Opening judging sets `opened_at`,** and `judging_started` is true once it's set (Phase 5's guard), even if judging is closed again later.
+- **Archiving also closes judging,** so unarchiving doesn't reopen it by surprise. An archived event can't be opened, synced or sent invites (409 `event_archived`) until it's unarchived.
+- **Archived links:** logging in with one shows `archived_message`. A judge already logged in sees it too.
+- **State changes aren't logged in `GavelSyncLog`,** for the same reason invites aren't: it would need a migration.
 
 ## Phase 8 — Smaller fixes (P10, P12)
 

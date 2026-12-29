@@ -30,6 +30,8 @@ def gavel_summary(event):
         "name": event.name,
         "last_synced": "2026-12-05T12:00:00Z",
         "judging_started": False,
+        "closed": True,
+        "archived": False,
         "projects": totals,
         "judges": totals,
         "invites": {"unknown": 0, "pending": 1, "queued": 0, "sent": 0, "failed": 0},
@@ -463,6 +465,39 @@ class GavelSyncTests(EventTestCase):
         response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
         self.assertEqual(response.json()["gavel"]["email_worker"], {"up": False, "queued": 4})
 
+    def test_event_state_is_passed_to_gavel(self, request):
+        opened = dict(gavel_summary(self.active_event), closed=False, judging_started=True)
+        request.return_value = gavel_response(opened)
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-state", {"closed": False}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), opened)
+        self.assertEqual(request.call_args.args[1], f"{self.event_url}/state")
+        self.assertEqual(self.sent_body(request), {"closed": False})
+
+    def test_invalid_event_state_is_refused(self, request):
+        for body in [{}, {"archived": True, "closed": False}]:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    f"/events/{self.active_event.id}/gavel-state", body, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+        request.assert_not_called()
+
+    def test_archived_event_is_passed_through(self, request):
+        request.return_value = gavel_response(
+            {"error": "Event RH is archived; unarchive it to open judging",
+             "code": "event_archived"},
+            status_code=409,
+        )
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-state", {"closed": False}, format="json",
+        )
+        self.assertEqual((response.status_code, response.json()["code"]), (409, "event_archived"))
+
     def test_other_gavel_errors_become_bad_gateway(self, request):
         # a rejected sync token is a server misconfiguration, not the caller's
         # auth failing, so it must not reach the frontend as a 401
@@ -658,6 +693,7 @@ class GavelSyncTests(EventTestCase):
             ("post", f"/events/{self.active_event.id}/gavel-sync"),
             ("post", f"/events/{self.active_event.id}/gavel-clear"),
             ("post", f"/events/{self.active_event.id}/gavel-invites"),
+            ("post", f"/events/{self.active_event.id}/gavel-state"),
         ]
         for method, url in endpoints:
             for role_set in refused:

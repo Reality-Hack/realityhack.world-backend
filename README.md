@@ -114,6 +114,11 @@ specific judges (`{"external_ids": [...]}`) or to every judge not yet sent one
 The status response's `gavel.email_worker` says whether Gavel's email worker is
 running.
 
+`POST /events/{id}/gavel-state` opens or closes judging for the event
+(`{"closed": false}` / `{"closed": true}`), or archives it (`{"archived": true}`),
+which stops its login links working. New events start closed in Gavel, so
+someone has to open judging before judges can vote.
+
 ## Deployment (Fly.io)
 
 The backend runs on Fly.io, built from `Dockerfile.fly`:

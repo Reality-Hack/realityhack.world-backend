@@ -13,6 +13,7 @@ Gavel endpoints used (bearer token = Gavel's SYNC_API_TOKEN):
     GET  {GAVEL_URL}/api/events/<event_id>        current counts; 404 if never synced
     POST {GAVEL_URL}/api/events/<event_id>/sync   body below
     POST {GAVEL_URL}/api/events/<event_id>/invites  {"external_ids": [...]} or {"only": "unsent"}
+    POST {GAVEL_URL}/api/events/<event_id>/state    {"closed": bool} and/or {"archived": bool}
     POST {GAVEL_URL}/api/events/<event_id>/clear
 
 Sync body:
@@ -443,6 +444,15 @@ def send_invites(event: Event, request: dict) -> dict:
     """
     result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/invites", request))
     return _check(serializers.GavelInviteResultSerializer, result)
+
+
+def set_event_state(event: Event, state: dict) -> dict:
+    """
+    Open or close judging for the event, or archive it (see
+    GavelEventStateRequestSerializer). Returns Gavel's event summary.
+    """
+    result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/state", state))
+    return _check(serializers.GavelEventSummarySerializer, result)
 
 
 def clear_event(event: Event, triggered_by: Attendee | None = None) -> dict:
