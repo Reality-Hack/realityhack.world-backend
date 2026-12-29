@@ -12,6 +12,7 @@ Gavel endpoints used (bearer token = Gavel's SYNC_API_TOKEN):
 
     GET  {GAVEL_URL}/api/events/<event_id>        current counts; 404 if never synced
     POST {GAVEL_URL}/api/events/<event_id>/sync   body below
+    POST {GAVEL_URL}/api/events/<event_id>/invites  {"external_ids": [...]} or {"only": "unsent"}
     POST {GAVEL_URL}/api/events/<event_id>/clear
 
 Sync body:
@@ -233,6 +234,7 @@ def _judge_record(external_id, attendee, rsvp, entry, status) -> dict:
         name = f"{attendee.first_name} {attendee.last_name}".strip() or attendee.email
     else:
         name = entry.get("name")
+    invite = entry.get("invite") or {}
     return {
         "external_id": external_id,
         "attendee_id": str(attendee.id) if attendee else None,
@@ -244,6 +246,9 @@ def _judge_record(external_id, attendee, rsvp, entry, status) -> dict:
         "status": status,
         "changes": entry.get("changes", {}),
         "missing": entry.get("missing", False),
+        "invite_status": invite.get("status", "unknown"),
+        "invite_sent_at": invite.get("sent_at"),
+        "invite_error": invite.get("error"),
     }
 
 
@@ -428,6 +433,16 @@ def sync_event(
     if dry_run:
         return call()
     return _logged(event, GavelSyncLog.Action.SYNC, triggered_by, call)
+
+
+def send_invites(event: Event, request: dict) -> dict:
+    """
+    Have Gavel email login links to the event's judges: {"external_ids":
+    [attendee IDs]} or {"only": "unsent"}. Returns who was queued. Not logged;
+    each judge's invite status shows on the Judging Sync page.
+    """
+    result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/invites", request))
+    return _check(serializers.GavelInviteResultSerializer, result)
 
 
 def clear_event(event: Event, triggered_by: Attendee | None = None) -> dict:

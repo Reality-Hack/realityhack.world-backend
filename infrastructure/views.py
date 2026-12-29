@@ -48,6 +48,8 @@ from infrastructure.serializers import (ApplicationSerializer,
                                         GavelSyncLogSerializer,
                                         GavelSyncRequestSerializer,
                                         GavelSyncResultSerializer,
+                                        GavelInviteRequestSerializer,
+                                        GavelInviteResultSerializer,
                                         GavelSyncStatusSerializer,
                                         ApplicationDetailSerializer,
                                         ApplicationQuestionSerializer,
@@ -1608,6 +1610,28 @@ def gavel_sync_view(request, event_id):
         result = gavel_sync.sync_event(
             event, triggered_by=_requesting_attendee(request), **options.validated_data
         )
+    except gavel_sync.GavelSyncError as e:
+        return _gavel_error(e)
+    return Response(result)
+
+
+@extend_schema(
+    request=GavelInviteRequestSerializer,
+    responses={200: GavelInviteResultSerializer, **GAVEL_ERROR_RESPONSES},
+    description=(
+        "Have Gavel email login links to the event's active judges: specific ones by "
+        'attendee ID, or {"only": "unsent"} for every judge whose invite is pending or '
+        "failed. A 409 with code email_disabled means Gavel has email turned off."
+    ),
+)
+@api_view(['POST'])
+@keycloak_roles([KeycloakRoles.GAVEL])
+def gavel_invites_view(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    body = GavelInviteRequestSerializer(data=request.data)
+    body.is_valid(raise_exception=True)
+    try:
+        result = gavel_sync.send_invites(event, body.validated_data)
     except gavel_sync.GavelSyncError as e:
         return _gavel_error(e)
     return Response(result)

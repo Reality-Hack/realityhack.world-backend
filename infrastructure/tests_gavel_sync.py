@@ -32,6 +32,9 @@ def gavel_summary(event):
         "judging_started": False,
         "projects": totals,
         "judges": totals,
+        "invites": {"unknown": 0, "pending": 1, "queued": 0, "sent": 0, "failed": 0},
+        # Gavel only checks the worker for GET /api/events/<id>
+        "email_worker": None,
     }
 
 
@@ -405,6 +408,61 @@ class GavelSyncTests(EventTestCase):
         response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
         self.assertEqual(response.json()["gavel_admin_url"], "https://judging.example.com/admin/")
 
+    def invite_result(self, queued=()):
+        return {
+            "queued": [
+                {"external_id": str(a.id), "name": a.first_name, "email": a.email} for a in queued
+            ],
+            "skipped": [],
+            "invite_error": None,
+            "event": gavel_summary(self.active_event),
+        }
+
+    def test_invites_are_passed_to_gavel(self, request):
+        request.return_value = gavel_response(self.invite_result([self.judge]))
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-invites",
+            {"external_ids": [str(self.judge.id)]}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), self.invite_result([self.judge]))
+        self.assertEqual(
+            request.call_args.args[1], f"{self.event_url}/invites",
+        )
+        self.assertEqual(self.sent_body(request), {"external_ids": [str(self.judge.id)]})
+
+        self.client.post(
+            f"/events/{self.active_event.id}/gavel-invites", {"only": "unsent"}, format="json",
+        )
+        self.assertEqual(self.sent_body(request), {"only": "unsent"})
+
+    def test_invite_request_needs_exactly_one_selector(self, request):
+        for body in [{}, {"only": "unsent", "external_ids": []}, {"only": "everyone"}]:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    f"/events/{self.active_event.id}/gavel-invites", body, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+        request.assert_not_called()
+
+    def test_email_disabled_is_passed_through(self, request):
+        request.return_value = gavel_response(
+            {"error": "Email is disabled in Gavel (disable_email)", "code": "email_disabled"},
+            status_code=409,
+        )
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-invites", {"only": "unsent"}, format="json",
+        )
+        self.assertEqual((response.status_code, response.json()["code"]), (409, "email_disabled"))
+
+    def test_status_includes_the_email_worker(self, request):
+        summary = dict(gavel_summary(self.active_event), email_worker={"up": False, "queued": 4})
+        request.return_value = gavel_response(summary)
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+        self.assertEqual(response.json()["gavel"]["email_worker"], {"up": False, "queued": 4})
+
     def test_other_gavel_errors_become_bad_gateway(self, request):
         # a rejected sync token is a server misconfiguration, not the caller's
         # auth failing, so it must not reach the frontend as a 401
@@ -448,10 +506,11 @@ class GavelSyncTests(EventTestCase):
 
         self.assertEqual(result["future"], {"a": 1})
 
-    def change(self, external_id, action, name="", changes=None, missing=False):
+    def change(self, external_id, action, name="", changes=None, missing=False, invite=None):
         return {
             "external_id": str(external_id), "name": name, "action": action,
-            "changes": changes or {}, "missing": missing,
+            "changes": changes or {}, "missing": missing, "will_invite": False,
+            "invite": invite,
         }
 
     def test_records_combine_gavel_changes_with_rh_data(self, request):
@@ -468,8 +527,11 @@ class GavelSyncTests(EventTestCase):
                 self.change("csv-7", "locked", "Imported", missing=True),
             ],
             "judges": [
-                self.change(self.judge.id, "unchanged", "Ada Lovelace"),
-                self.change(self.canceled_judge.id, "deactivated", "G. Hopper", missing=True),
+                self.change(self.judge.id, "unchanged", "Ada Lovelace", invite={
+                    "status": "sent", "sent_at": "2026-12-28T10:00:00Z", "error": None,
+                }),
+                self.change(self.canceled_judge.id, "deactivated", "G. Hopper", missing=True,
+                            invite={"status": "failed", "sent_at": None, "error": "bounced"}),
             ],
         }))
 
@@ -512,12 +574,15 @@ class GavelSyncTests(EventTestCase):
                 "external_id": str(self.judge.id), "attendee_id": str(self.judge.id),
                 "name": "Ada Lovelace", "email": "ada@example.com", "sponsor_company": None,
                 "status": "synced", "changes": {}, "missing": False,
+                "invite_status": "sent", "invite_sent_at": "2026-12-28T10:00:00Z",
+                "invite_error": None,
             },
             {
                 "external_id": str(self.canceled_judge.id),
                 "attendee_id": str(self.canceled_judge.id), "name": "Grace Hopper",
                 "email": "grace@example.com", "sponsor_company": None,
                 "status": "removed", "changes": {}, "missing": True,
+                "invite_status": "failed", "invite_sent_at": None, "invite_error": "bounced",
             },
         ])
         # the stored log has the records too, for the history
@@ -592,6 +657,7 @@ class GavelSyncTests(EventTestCase):
             ("get", f"/events/{self.active_event.id}/gavel-sync"),
             ("post", f"/events/{self.active_event.id}/gavel-sync"),
             ("post", f"/events/{self.active_event.id}/gavel-clear"),
+            ("post", f"/events/{self.active_event.id}/gavel-invites"),
         ]
         for method, url in endpoints:
             for role_set in refused:

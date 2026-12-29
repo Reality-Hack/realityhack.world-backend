@@ -247,19 +247,19 @@ Notes from implementing it:
 ## Phase 6 — Invite tracking (P8)
 
 **Gavel**
-- [ ] Add columns to `Annotator` through `gavel/migrations.py`:
+- [x] Add columns to `Annotator` through `gavel/migrations.py`:
   - `invite_status`: `pending` / `queued` / `sent` / `failed`
   - `invite_sent_at`
   - `invite_error`
-- [ ] Change `send_emails` to take annotator IDs. It builds each email and records `sent`, or `failed` with the SMTP error, per judge.
-- [ ] Rename `invites_sent` to `invites_queued` in the sync response.
-- [ ] Dry runs list who would get an invite. Judge `changes` entries get `will_invite: true`.
-- [ ] When sync changes a judge's email, give them a new `secret` and set `invite_status` back to `pending`. The old link stops working, since it may have gone to the wrong address. The judges table shows them as unsent, so organizers can resend.
-- [ ] New endpoint `POST /api/events/<id>/invites`, with a Pydantic body `{external_ids: list[str]} | {only: "unsent"}`. It returns who was queued.
-- [ ] The event summary adds:
+- [x] Change `send_emails` to take annotator IDs. It builds each email and records `sent`, or `failed` with the SMTP error, per judge.
+- [x] Rename `invites_sent` to `invites_queued` in the sync response.
+- [x] Dry runs list who would get an invite. Judge `changes` entries get `will_invite: true`.
+- [x] When sync changes a judge's email, give them a new `secret` and set `invite_status` back to `pending`. The old link stops working, since it may have gone to the wrong address. The judges table shows them as unsent, so organizers can resend.
+- [x] New endpoint `POST /api/events/<id>/invites`, with a Pydantic body `{external_ids: list[str]} | {only: "unsent"}`. It returns who was queued.
+- [x] The event summary adds:
   - invite counts by status
   - `email_worker: {up, queued}`, where `up` comes from `celery.control.ping(timeout=1)` and `queued` from the length of the Redis `celery` list
-- [ ] Tests:
+- [x] Tests:
   - the task updates each judge's status
   - a failed send records the error
   - resend only queues the judges it should
@@ -267,13 +267,24 @@ Notes from implementing it:
   - an email change gives the judge a new secret, the old link no longer logs in, and `invite_status` goes back to `pending`
 
 **Backend**
-- [ ] Add `invite_status` to judge `records` (Phase 4).
-- [ ] `POST /events/{id}/gavel-invites`, gated by the gavel role, passes through to Gavel's endpoint, with a serializer and schema.
-- [ ] Add `email_worker` to the summary serializer.
+- [x] Add `invite_status` to judge `records` (Phase 4).
+- [x] `POST /events/{id}/gavel-invites`, gated by the gavel role, passes through to Gavel's endpoint, with a serializer and schema.
+- [x] Add `email_worker` to the summary serializer.
 
 **Frontend**
-- [ ] The judges table shows each judge's invite status, with **Resend** on failed or pending judges and **Send to all unsent**.
-- [ ] A warning banner when `email_worker.up` is false and invites are queued.
+- [x] The judges table shows each judge's invite status, with **Resend** on failed or pending judges and **Send to all unsent**.
+- [x] A warning banner when `email_worker.up` is false and invites are queued.
+
+Notes from implementing it:
+- **An extra `unknown` status.** The migration gives existing judges `unknown`, since they may have been invited before tracking. "Send to unsent" (pending or failed) skips them, but they can be resent one at a time.
+- **The worker builds no emails.** The request builds them (links need the request's host or `server_name`) and passes `(annotator_id, to, subject, body)` to `send_emails`. That task still accepts the old 3-tuples, for the admin pages' plain emails. Results for a judge whose email changed after queueing are dropped.
+- **Judges are committed as `queued` before the task is queued,** so a fast worker's `sent` can't be overwritten. If the broker is down, they're marked `failed`.
+- **The judge's session is checked too.** Changing the secret alone wouldn't log out someone already using the old link, so login now stores the secret and the session must match it. Sessions from before this are still accepted.
+- **Judge `changes` entries include `invite` (status, sent_at, error),** which is where `records` gets `invite_status`.
+- **`email_worker` is only checked on `GET /api/events/<id>`** (the ping waits up to a second). Its `queued` counts send tasks, not emails, so the banner uses the judges' `queued` count.
+- **Not logged:** invites aren't stored in `GavelSyncLog`. Adding an action needs a migration, and each judge's status already shows on the page.
+- **The preview doesn't use `will_invite`:** the backend still forces `send_invites` off for dry runs. Direct API callers can use it.
+- **No resend for a judge whose email is changing.** Gavel still has the old address until the sync, so their row says to sync first.
 
 ## Phase 7 — Open and close judging per event, and archive (P9)
 

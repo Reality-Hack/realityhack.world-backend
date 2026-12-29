@@ -312,6 +312,8 @@ SPECTACULAR_SETTINGS = {
     'ENUM_NAME_OVERRIDES': {
         # Use clean names as keys, enum classes as values
         'ParticipationClassEnum': 'infrastructure.models.ParticipationClass',
+        'GavelInviteStatusEnum': 'infrastructure.serializers.GAVEL_INVITE_STATUSES',
+        'GavelInviteOnlyEnum': 'infrastructure.serializers.GAVEL_INVITE_ONLY_CHOICES',
         'ApplicationStatusEnum': 'infrastructure.models.Application.Status',
         'MentorHelpRequestStatusEnum': 'infrastructure.models.MentorRequestStatus',
         'HardwareRequestStatusEnum': 'infrastructure.models.HardwareRequestStatus',

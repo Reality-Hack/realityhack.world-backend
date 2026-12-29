@@ -108,6 +108,12 @@ approved in `allow_deactivate`, or it gets a 409
 showed. `manage.py sync_gavel --allow-deactivations` approves what a dry run
 reports. Once judging has started, syncs don't disable anything.
 
+`POST /events/{id}/gavel-invites` has Gavel email login links, either to
+specific judges (`{"external_ids": [...]}`) or to every judge not yet sent one
+(`{"only": "unsent"}`). Each judge's invite status is in the sync `records`.
+The status response's `gavel.email_worker` says whether Gavel's email worker is
+running.
+
 ## Deployment (Fly.io)
 
 The backend runs on Fly.io, built from `Dockerfile.fly`:
