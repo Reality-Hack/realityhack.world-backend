@@ -314,8 +314,12 @@ Notes from implementing it:
 
 ## Phase 8 — Smaller fixes (P10, P12)
 
-- [ ] **P10:** `/api/decisions.csv` accepts `?event=` and filters by the judge's `event_id`. The admin page's vote counts follow the admin's selected event.
-- [ ] **P12 (optional):** a one-time adopt endpoint matching judges by email and projects by name within an event, which fills in `external_id`. Return the matches for review before saving. Only build this if an existing CSV event needs to move to sync.
+- [x] **P10:** `/api/decisions.csv` accepts `?event=` and filters by the judge's `event_id`. The admin page's vote counts follow the admin's selected event.
+- [ ] **P12 (optional):** a one-time adopt endpoint matching judges by email and projects by name within an event, which fills in `external_id`. Return the matches for review before saving. Only build this if an existing CSV event needs to move to sync. *Not built: no event needs it yet.*
+
+Notes from implementing it:
+- Votes are scoped by the event of the judge who cast them. "Not in an event" shows votes from judges with no event.
+- The admin's Stats section links to the votes CSV for the event being viewed.
 
 ## Documentation — update the READMEs (P14)
 
