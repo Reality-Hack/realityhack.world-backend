@@ -95,6 +95,11 @@ Gavel's request errors (400, 404, 409) are passed through with its `code` and
 `details`; other Gavel failures become a 502. See Gavel's `runbook.md` for its
 side of the setup, including the Celery worker that sends invite emails.
 
+Sync results include `records`: Gavel's per-record `changes`, joined with
+RH.world projects, teams and attendees (`build_records`). Deploy Gavel first.
+A Gavel without per-record changes still works, but the response then has no
+`records`, and the page falls back to listing only the skipped projects.
+
 ## Deployment (Fly.io)
 
 The backend runs on Fly.io, built from `Dockerfile.fly`:

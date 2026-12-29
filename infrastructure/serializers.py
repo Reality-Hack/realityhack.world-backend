@@ -1364,15 +1364,99 @@ class GavelSkippedProjectSerializer(serializers.Serializer):
     reason = serializers.CharField(help_text='e.g. "no table assigned", "no team", "community hack"')
 
 
+class GavelFieldChangeSerializer(serializers.Serializer):
+    """A field's value in Gavel ("from") and the value the sync sends ("to")."""
+    to = serializers.CharField(allow_blank=True)
+
+    def get_fields(self):
+        # "from" is a Python keyword, so it can't be declared as an attribute
+        fields = super().get_fields()
+        fields["from"] = serializers.CharField(allow_null=True, allow_blank=True)
+        return fields
+
+
+GAVEL_RECORD_ACTIONS = ["created", "updated", "reactivated", "unchanged", "locked", "deactivated"]
+
+
+class GavelRecordChangeSerializer(serializers.Serializer):
+    """What a sync did, or would do, to one record in Gavel."""
+    external_id = serializers.CharField()
+    name = serializers.CharField(allow_blank=True)
+    action = serializers.ChoiceField(choices=GAVEL_RECORD_ACTIONS)
+    changes = serializers.DictField(
+        child=GavelFieldChangeSerializer(),
+        help_text="Fields that differ. For locked records, what the sync would have changed",
+    )
+    missing = serializers.BooleanField(help_text="In Gavel but not sent by RH.world")
+
+
+class GavelSyncChangesSerializer(serializers.Serializer):
+    projects = GavelRecordChangeSerializer(many=True, required=False)
+    judges = GavelRecordChangeSerializer(many=True, required=False)
+
+
+GAVEL_RECORD_STATUSES = [
+    ("new", "Not in Gavel yet"),
+    ("changed", "In Gavel but out of date, or coming back after being removed"),
+    ("synced", "In Gavel and up to date"),
+    ("locked", "Edited in Gavel, so syncs leave it alone"),
+    ("removed", "In Gavel but no longer sent, so it's deactivated"),
+    ("skipped", "Not sent to Gavel, see skipped_reason"),
+]
+
+
+class GavelProjectRecordSerializer(serializers.Serializer):
+    external_id = serializers.CharField(help_text="The project ID sent to Gavel")
+    project_id = serializers.UUIDField(
+        allow_null=True, help_text="Null if the project no longer exists in RH.world",
+    )
+    name = serializers.CharField(allow_null=True)
+    team_id = serializers.UUIDField(allow_null=True)
+    team_name = serializers.CharField(allow_null=True)
+    location = serializers.CharField(allow_null=True)
+    status = serializers.ChoiceField(choices=GAVEL_RECORD_STATUSES)
+    changes = serializers.DictField(child=GavelFieldChangeSerializer())
+    missing = serializers.BooleanField(help_text="In Gavel but not sent this time")
+    skipped_reason = serializers.CharField(allow_null=True)
+
+
+class GavelJudgeRecordSerializer(serializers.Serializer):
+    external_id = serializers.CharField(help_text="The attendee ID sent to Gavel")
+    attendee_id = serializers.UUIDField(
+        allow_null=True, help_text="Null if the attendee no longer exists in RH.world",
+    )
+    name = serializers.CharField(allow_null=True)
+    email = serializers.CharField(allow_null=True)
+    sponsor_company = serializers.CharField(allow_null=True)
+    status = serializers.ChoiceField(
+        choices=[s for s in GAVEL_RECORD_STATUSES if s[0] != "skipped"],
+    )
+    changes = serializers.DictField(child=GavelFieldChangeSerializer())
+    missing = serializers.BooleanField(help_text="In Gavel but not sent this time")
+
+
+class GavelSyncRecordsSerializer(serializers.Serializer):
+    projects = GavelProjectRecordSerializer(many=True)
+    judges = GavelJudgeRecordSerializer(many=True)
+
+
 class GavelSyncResultSerializer(serializers.Serializer):
     dry_run = serializers.BooleanField(help_text="True if nothing was saved")
     event = GavelEventSummarySerializer()
     projects = GavelRecordCountsSerializer(required=False)
     judges = GavelRecordCountsSerializer(required=False)
+    changes = GavelSyncChangesSerializer(
+        required=False, help_text="From Gavel: what happened to each record",
+    )
     invites_sent = serializers.IntegerField(required=False)
     invite_error = serializers.CharField(required=False)
     skipped_projects = GavelSkippedProjectSerializer(
         many=True, help_text="Added by RH.world: projects that weren't sent to Gavel, and why",
+    )
+    records = GavelSyncRecordsSerializer(
+        required=False,
+        help_text="Added by RH.world: every project and judge with its sync status. "
+        "Missing if Gavel doesn't report changes",
     )
 
 

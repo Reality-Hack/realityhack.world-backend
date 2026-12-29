@@ -79,7 +79,9 @@ class GavelSyncTests(EventTestCase):
             first_name="Ada", last_name="Lovelace", email="ada@example.com"
         )
         self.make_rsvp(self.judge, models.ParticipationClass.JUDGE)
-        canceled = factories.AttendeeFactory()
+        self.canceled_judge = canceled = factories.AttendeeFactory(
+            first_name="Grace", last_name="Hopper", email="grace@example.com",
+        )
         self.make_rsvp(
             canceled, models.ParticipationClass.JUDGE, models.EventRsvp.Status.CANCELED
         )
@@ -387,13 +389,132 @@ class GavelSyncTests(EventTestCase):
         self.assertIn("unexpected response", response.json()["error"])
 
     def test_extra_gavel_fields_are_passed_through(self, request):
-        # lets Gavel add fields (e.g. per-record changes) before the backend
-        # serializers know about them
-        request.return_value = gavel_response(dict(sync_result(self.active_event), changes={"projects": []}))
+        # lets Gavel add fields before the backend serializers know about them
+        request.return_value = gavel_response(dict(sync_result(self.active_event), future={"a": 1}))
 
         result = gavel_sync.sync_event(self.active_event)
 
-        self.assertEqual(result["changes"], {"projects": []})
+        self.assertEqual(result["future"], {"a": 1})
+
+    def change(self, external_id, action, name="", changes=None, missing=False):
+        return {
+            "external_id": str(external_id), "name": name, "action": action,
+            "changes": changes or {}, "missing": missing,
+        }
+
+    def test_records_combine_gavel_changes_with_rh_data(self, request):
+        deleted_project_id = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        location_change = {"location": {"from": "Table 3", "to": "Stata: 32-124, Table 7"}}
+        request.return_value = gavel_response(dict(sync_result(self.active_event), changes={
+            "projects": [
+                self.change(self.project.id, "updated", "Rocket VR", location_change),
+                # skipped this time, so Gavel deactivates it
+                self.change(self.no_table_project.id, "deactivated", "Floating", missing=True),
+                # deleted from RH.world, so only Gavel knows its name
+                self.change(deleted_project_id, "deactivated", "Gone VR", missing=True),
+                # imported into Gavel with an ID that isn't ours
+                self.change("csv-7", "locked", "Imported", missing=True),
+            ],
+            "judges": [
+                self.change(self.judge.id, "unchanged", "Ada Lovelace"),
+                self.change(self.canceled_judge.id, "deactivated", "G. Hopper", missing=True),
+            ],
+        }))
+
+        records = gavel_sync.sync_event(self.active_event)["records"]
+
+        def project_record(**fields):
+            return {
+                "project_id": None, "name": None, "team_id": None, "team_name": None,
+                "location": None, "changes": {}, "missing": False, "skipped_reason": None,
+                **fields,
+            }
+
+        community_team = self.community_project.team
+        self.assertEqual(records["projects"], [
+            project_record(
+                external_id=str(self.project.id), project_id=str(self.project.id),
+                name="Rocket VR", team_id=str(self.team.id), team_name="Team Rocket",
+                location="Stata: 32-124, Table 7", status="changed", changes=location_change,
+            ),
+            project_record(
+                external_id=str(self.no_table_project.id),
+                project_id=str(self.no_table_project.id), name="Floating",
+                team_id=str(self.no_table_project.team.id), team_name="Tableless",
+                status="removed", missing=True, skipped_reason="no table assigned",
+            ),
+            project_record(
+                external_id=deleted_project_id, name="Gone VR", status="removed", missing=True,
+            ),
+            project_record(external_id="csv-7", name="Imported", status="locked", missing=True),
+            project_record(
+                external_id=str(self.community_project.id),
+                project_id=str(self.community_project.id), name="Community",
+                team_id=str(community_team.id), team_name="Open Lab",
+                location=gavel_sync.project_location(community_team.table),
+                status="skipped", skipped_reason="community hack",
+            ),
+        ])
+        self.assertEqual(records["judges"], [
+            {
+                "external_id": str(self.judge.id), "attendee_id": str(self.judge.id),
+                "name": "Ada Lovelace", "email": "ada@example.com", "sponsor_company": None,
+                "status": "synced", "changes": {}, "missing": False,
+            },
+            {
+                "external_id": str(self.canceled_judge.id),
+                "attendee_id": str(self.canceled_judge.id), "name": "Grace Hopper",
+                "email": "grace@example.com", "sponsor_company": None,
+                "status": "removed", "changes": {}, "missing": True,
+            },
+        ])
+        # the stored log has the records too, for the history
+        self.assertEqual(models.GavelSyncLog.objects.for_event(self.active_event).get().result["records"], records)
+
+    def test_record_statuses(self, request):
+        for action, status in [
+            ("created", "new"), ("updated", "changed"), ("reactivated", "changed"),
+            ("unchanged", "synced"), ("locked", "locked"), ("deactivated", "removed"),
+        ]:
+            with self.subTest(action=action):
+                request.return_value = gavel_response(dict(
+                    sync_result(self.active_event),
+                    changes={"projects": [self.change(self.project.id, action)]},
+                ))
+                records = gavel_sync.sync_event(self.active_event, dry_run=True)["records"]
+                self.assertEqual(records["projects"][0]["status"], status)
+                self.assertEqual(records["judges"], [])
+
+    def test_no_records_without_gavel_changes(self, request):
+        # an older Gavel that doesn't report per-record changes
+        request.return_value = gavel_response(sync_result(self.active_event))
+
+        result = gavel_sync.sync_event(self.active_event)
+
+        self.assertNotIn("records", result)
+        self.assertEqual(len(result["skipped_projects"]), 2)
+
+    def test_unexpected_gavel_changes_are_rejected(self, request):
+        request.return_value = gavel_response(dict(
+            sync_result(self.active_event),
+            changes={"projects": [self.change(self.project.id, "exploded")]},
+        ))
+
+        with self.assertRaisesMessage(gavel_sync.GavelSyncError, "unexpected response"):
+            gavel_sync.sync_event(self.active_event)
+
+    def test_sync_endpoint_returns_records(self, request):
+        request.return_value = gavel_response(dict(
+            sync_result(self.active_event, dry_run=True),
+            changes={"projects": [], "judges": [self.change(self.judge.id, "created")]},
+        ))
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync", {"dry_run": True}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["records"]["judges"][0]["status"], "new")
 
     @override_settings(GAVEL_SYNC_TIMEOUT=30, GAVEL_STATUS_TIMEOUT=5)
     def test_status_uses_shorter_timeout(self, request):

@@ -140,43 +140,61 @@ The `gavel` role alone grants Gavel features, and admin alone doesn't include it
 Goal: preview shows every team and judge, whether each one is already in Gavel, what will change, and why anything is skipped. Each team links to its admin page so organizers can fix it and preview again. This also covers P11 (seeing locked records).
 
 **Gavel**
-- [ ] Every sync response, dry run or real, includes the change made to each record, alongside the counts:
+- [x] Every sync response, dry run or real, includes the change made to each record, alongside the counts:
   ```json
   "changes": {
-    "projects": [{"external_id": "…", "name": "…", "action": "created|updated|reactivated|unchanged|deactivated|locked", "changed_fields": ["location"]}],
-    "judges":   [{"external_id": "…", "name": "…", "action": "…", "changed_fields": []}]
+    "projects": [
+      {"external_id": "…", "name": "…", "action": "updated",
+       "changes": {"location": {"from": "Table 3", "to": "Stata: 32-124, Table 7 (floor 1)"}}},
+      {"external_id": "…", "name": "…", "action": "deactivated", "missing": true}
+    ],
+    "judges": [{"external_id": "…", "name": "…", "action": "unchanged", "changes": {}}]
   }
   ```
-  `_upsert` already goes through every record, so it records an entry wherever it adds to a count. Entries for deactivated records include `name`, because those records aren't in the payload. Add these to the Pydantic `SyncResult`.
-- [ ] Tests: each `action` is produced correctly. `changed_fields` lists only the fields that differ.
+  - `action` is one of `created`, `updated`, `reactivated`, `unchanged`, `locked`, `deactivated`.
+  - `_upsert` already goes through every record, so it records an entry wherever it adds to a count. The diff is worked out before rollback or commit, so a dry run and a real sync return the same list.
+  - `changes` gives `{from, to}` per differing field, so the preview can show the old and new values.
+  - `reactivated` (inactive → active) still counts toward `updated`, so the counts don't change shape.
+  - `locked` entries list the fields sync would have changed (P11).
+  - `missing: true` marks records in Gavel that aren't in the payload. They're deactivated, or reported as locked if locked. Their `name` comes from the Gavel record.
+  - `unchanged` records are included so the preview can list every record.
+  - Judge entries carry only synced fields (`name`, `email`, `description`), never `secret`.
+  - Add these to the Pydantic `SyncResult` (`RecordChange`, `FieldChange`, `SyncChanges`).
+  - Missing records are only reported when `deactivate_missing` is on (as with the counts). Records that are already inactive and still missing aren't reported.
+- [x] Tests: each `action` is produced correctly. `changes` lists only the fields that differ, with the right `from`/`to`. Dry run and real sync return the same `changes`.
 
 **Backend**
-- [ ] Combine Gavel's `changes` with RH.world data into `records` in the sync response:
+- [x] Combine Gavel's `changes` with RH.world data into `records` in the sync response:
   - **Projects:** `project_id`, `project_name`, `team_id`, `team_name`, `location`. `status` is one of:
     - `new`: not in Gavel yet
-    - `changed`: in Gavel but out of date, with `changed_fields`
-    - `in_sync`
-    - `locked`: edited in Gavel and won't be updated
+    - `changed`: in Gavel but out of date, or reactivated, with `changes` (`{from, to}` per field)
+    - `synced`: in Gavel and up to date
+    - `locked`: edited in Gavel and won't be updated, with the `changes` sync would have made
     - `removed`: in Gavel but no longer sent, so it will be deactivated
     - `skipped`: with `skipped_reason` (no team, community hack, no table)
 
     Skipped projects come from `build_payload`. `skipped_projects` stays for one release so the frontend can switch over.
   - **Judges:** `attendee_id`, `name`, `email`, `sponsor_company`, and the same `status` values, without `skipped`.
   - For `removed` records, look up the project or attendee by `external_id` to get RH.world names and team IDs where they still exist.
-- [ ] Add `GavelSyncRecordSerializer` and add it to the schema.
-- [ ] Tests for each status, including a skipped project with no table and a removed project that was deleted in RH.world.
+- [x] Add `GavelProjectRecordSerializer` / `GavelJudgeRecordSerializer` (and Gavel's `GavelRecordChangeSerializer`) to the schema. `records` is optional: it's left out if Gavel doesn't report `changes`.
+- [x] Tests for each status, including a skipped project with no table and a removed project that was deleted in RH.world.
 
 **Frontend**
-- [ ] The preview shows two tables, Projects and Judges, with a status badge, a filter by status, and the counts summary above.
-- [ ] Project rows link to the team's admin page, `/admin/teams/:team_id`. Skipped rows show the reason, for example "no table assigned", so the fix is one click away.
-- [ ] Judge rows link to `/admin/rsvp/judges?search=<email>`. There's no per-judge detail page, but this is a small change:
+- [x] The preview shows two tables, Projects and Judges, with a status badge, a filter by status, and the counts summary above.
+- [x] Project rows link to the team's admin page, `/admin/teams/:team_id`. Skipped rows show the reason, for example "no table assigned", so the fix is one click away.
+- [x] Judge rows link to `/admin/rsvp/judges?search=<email>`. There's no per-judge detail page, but this is a small change:
   - `Table` (`src/components/Table.tsx`) keeps its search text in `useState('')`. Add an `initialSearch` prop to start it from.
   - `RSVPTable` reads `?search=` with `useSearchParams` and passes it through.
   - If that turns out to be more involved, judge rows get no link. Project rows still link to their teams.
-- [ ] Changed rows show `changed_fields`. Locked rows show "edited in Gavel, unlock there to resume syncing".
-- [ ] Run a dry run automatically when the page loads, and again after each sync or clear, so the tables always show the current state. That's safe once Phase 1 is done.
+- [x] Changed rows show each field's old → new value. Locked rows show the values sync would have set, and "edited in Gavel, unlock there to resume syncing".
+- [x] Run a dry run automatically when the page loads, and again after each sync or clear, so the tables always show the current state. That's safe once Phase 1 is done.
   - Dry runs aren't logged, so loading the page doesn't add history entries.
   - The **Preview** button becomes **Refresh**.
+
+Notes from implementing it:
+- A project skipped this time but still in Gavel appears once, as `removed` with its `skipped_reason`.
+- Records with IDs that aren't RH.world UUIDs (e.g. CSV imports) still appear, with Gavel's name and no links.
+- The regenerated types rename `ActionEnum` to `GavelSyncLogActionEnum`, since `action` now names two enums. Nothing else used it.
 
 ## Phase 5 — Guard against bulk deactivation (P7)
 
