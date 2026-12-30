@@ -12,6 +12,8 @@ Gavel endpoints used (bearer token = Gavel's SYNC_API_TOKEN):
 
     GET  {GAVEL_URL}/api/events/<event_id>        current counts; 404 if never synced
     POST {GAVEL_URL}/api/events/<event_id>/sync   body below
+    POST {GAVEL_URL}/api/events/<event_id>/invites  {"external_ids": [...]} or {"only": "unsent"}
+    POST {GAVEL_URL}/api/events/<event_id>/state    {"closed": bool} and/or {"archived": bool}
     POST {GAVEL_URL}/api/events/<event_id>/clear
 
 Sync body:
@@ -27,17 +29,28 @@ Sync body:
              "description": "..."}
         ],
         "dry_run": false,
-        "send_invites": false
+        "send_invites": false,
+        "allow_deactivate": {"projects": ["<project uuid>"], "judges": []}
     }
+
+Gavel refuses (409, "deactivation_confirmation_required") a sync that would
+deactivate more than its limit unless each record is in allow_deactivate, and
+once judging has started it doesn't deactivate anything.
 
 Gavel's responses are checked against the serializers in
 infrastructure/serializers.py (GavelSyncResultSerializer etc.) and then passed
-through to the frontend unchanged, except that sync results also list the
-projects that were left out and why. Gavel's 4xx errors that describe the
+through to the frontend unchanged, except that sync results also get:
+
+- "skipped_projects": projects that were left out, and why
+- "records": Gavel's per-record "changes" combined with RH.world data, one row
+  per project or judge with a status and the IDs the frontend links to (see
+  build_records)
+ Gavel's 4xx errors that describe the
 request (400, 404, 409) are passed through with their status code and body;
 anything else becomes a 502.
 """
 import logging
+import uuid
 from dataclasses import dataclass, field
 
 import requests
@@ -85,6 +98,10 @@ class GavelPayload:
     judges: list[dict] = field(default_factory=list)
     # Projects left out of the sync, with the reason
     skipped_projects: list[dict] = field(default_factory=list)
+    # Everything the payload was built from, by external_id, so sync results
+    # can be matched back to RH.world (includes skipped projects)
+    project_objects: dict[str, Project] = field(default_factory=dict)
+    judge_rsvps: dict[str, EventRsvp] = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return {
@@ -145,6 +162,7 @@ def build_payload(event: Event) -> GavelPayload:
         .order_by("name")
     )
     for project in projects:
+        payload.project_objects[str(project.id)] = project
         team = project.team
         if team is None:
             reason = "no team"
@@ -166,9 +184,132 @@ def build_payload(event: Event) -> GavelPayload:
         .select_related("attendee", "sponsor_company")
         .order_by("attendee__last_name", "attendee__first_name")
     )
-    payload.judges = [judge_to_gavel(rsvp) for rsvp in judges]
+    for rsvp in judges:
+        payload.judges.append(judge_to_gavel(rsvp))
+        payload.judge_rsvps[str(rsvp.attendee_id)] = rsvp
 
     return payload
+
+
+# Gavel's per-record action -> the status the frontend shows
+RECORD_STATUSES = {
+    "created": "new",
+    "updated": "changed",
+    "reactivated": "changed",
+    "unchanged": "synced",
+    "locked": "locked",
+    "deactivated": "removed",
+    "deactivation_blocked": "deactivation_blocked",
+}
+
+
+def _uuids(values) -> list[uuid.UUID]:
+    """The values that are UUIDs; anything else can't be an RH.world ID."""
+    ids = []
+    for value in values:
+        try:
+            ids.append(uuid.UUID(str(value)))
+        except ValueError:
+            pass
+    return ids
+
+
+def _project_record(external_id, project, entry, status, skipped_reason=None) -> dict:
+    team = project.team if project else None
+    return {
+        "external_id": external_id,
+        "project_id": str(project.id) if project else None,
+        "name": (project.name or (team.name if team else None)) if project else entry.get("name"),
+        "team_id": str(team.id) if team else None,
+        "team_name": team.name if team else None,
+        "location": project_location(team.table) if team and team.table else None,
+        "status": status,
+        "changes": entry.get("changes", {}),
+        "missing": entry.get("missing", False),
+        "skipped_reason": skipped_reason,
+    }
+
+
+def _judge_record(external_id, attendee, rsvp, entry, status) -> dict:
+    if attendee is not None:
+        name = f"{attendee.first_name} {attendee.last_name}".strip() or attendee.email
+    else:
+        name = entry.get("name")
+    invite = entry.get("invite") or {}
+    return {
+        "external_id": external_id,
+        "attendee_id": str(attendee.id) if attendee else None,
+        "name": name,
+        "email": attendee.email if attendee else None,
+        "sponsor_company": (
+            rsvp.sponsor_company.name if rsvp and rsvp.sponsor_company else None
+        ),
+        "status": status,
+        "changes": entry.get("changes", {}),
+        "missing": entry.get("missing", False),
+        "invite_status": invite.get("status", "unknown"),
+        "invite_sent_at": invite.get("sent_at"),
+        "invite_error": invite.get("error"),
+    }
+
+
+def build_records(payload: GavelPayload, changes: dict) -> dict:
+    """
+    One row per project and judge, from Gavel's per-record changes and the
+    projects that weren't sent. Records Gavel has but we didn't send (e.g. a
+    project deleted, or a judge who cancelled) are looked up so they still
+    show RH.world names and link to their team where they exist.
+
+    A project that was skipped this time but is still in Gavel appears once,
+    with Gavel's status (e.g. "removed") and the skipped reason.
+    """
+    project_changes = changes.get("projects", [])
+    judge_changes = changes.get("judges", [])
+
+    # records Gavel has that weren't in the payload
+    missing_projects = [
+        e["external_id"] for e in project_changes
+        if e["external_id"] not in payload.project_objects
+    ]
+    missing_judges = [
+        e["external_id"] for e in judge_changes
+        if e["external_id"] not in payload.judge_rsvps
+    ]
+    other_projects = {
+        str(p.id): p for p in Project.objects.for_event(payload.event)
+        .filter(id__in=_uuids(missing_projects))
+        .select_related("team__table__location")
+    }
+    attendees = {
+        str(a.id): a for a in Attendee.objects.filter(id__in=_uuids(missing_judges))
+    }
+    skipped = {p["external_id"]: p["reason"] for p in payload.skipped_projects}
+
+    projects = []
+    for entry in project_changes:
+        external_id = entry["external_id"]
+        project = payload.project_objects.get(external_id) or other_projects.get(external_id)
+        projects.append(_project_record(
+            external_id, project, entry, RECORD_STATUSES[entry["action"]],
+            skipped_reason=skipped.pop(external_id, None),
+        ))
+    # skipped projects that Gavel doesn't have (or wasn't asked about)
+    for external_id, reason in skipped.items():
+        projects.append(_project_record(
+            external_id, payload.project_objects[external_id], {}, "skipped",
+            skipped_reason=reason,
+        ))
+
+    judges = []
+    for entry in judge_changes:
+        external_id = entry["external_id"]
+        rsvp = payload.judge_rsvps.get(external_id)
+        attendee = rsvp.attendee if rsvp else attendees.get(external_id)
+        judges.append(_judge_record(
+            external_id, attendee, rsvp, entry, RECORD_STATUSES[entry["action"]],
+        ))
+
+    return {"projects": projects, "judges": judges}
 
 
 def _gavel_request(
@@ -234,6 +375,13 @@ def _logged(event, action, triggered_by, call) -> dict:
     return result
 
 
+def gavel_admin_url() -> str | None:
+    """Gavel's admin page as browsers reach it, if GAVEL_PUBLIC_URL is set."""
+    if not settings.GAVEL_PUBLIC_URL:
+        return None
+    return f"{settings.GAVEL_PUBLIC_URL.rstrip('/')}/admin/"
+
+
 def get_event_summary(event: Event) -> dict | None:
     """What Gavel currently holds for the event, or None if it's never been synced."""
     response = _gavel_request(
@@ -249,6 +397,7 @@ def sync_event(
     triggered_by: Attendee | None = None,
     dry_run: bool = False,
     send_invites: bool = False,
+    allow_deactivate: dict | None = None,
 ) -> dict:
     """
     Push all of the event's judgeable projects and judges to Gavel. With
@@ -256,24 +405,54 @@ def sync_event(
     runs aren't logged.
 
     The result is Gavel's response plus "skipped_projects": projects that
-    weren't sent (e.g. no table assigned), so admins can fix them.
+    weren't sent (e.g. no table assigned), so admins can fix them, and
+    "records": every project and judge with its status (see build_records).
 
     Invites are never requested on a dry run. Gavel also refuses to send them
     then; this is a second safeguard.
+
+    allow_deactivate ({"projects": [...], "judges": [...]}, external_ids)
+    approves deactivations over Gavel's limit. Without it, such a sync fails
+    with a 409 listing them, which is logged like any other failure.
     """
     if dry_run:
         send_invites = False
     payload = build_payload(event)
     body = dict(payload.to_json(), dry_run=dry_run, send_invites=send_invites)
+    if allow_deactivate:
+        body["allow_deactivate"] = allow_deactivate
 
     def call():
         result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/sync", body))
         result["skipped_projects"] = payload.skipped_projects
-        return _check(serializers.GavelSyncResultSerializer, result)
+        _check(serializers.GavelSyncResultSerializer, result)
+        # older Gavels don't report per-record changes
+        if "changes" in result:
+            result["records"] = build_records(payload, result["changes"])
+        return result
 
     if dry_run:
         return call()
     return _logged(event, GavelSyncLog.Action.SYNC, triggered_by, call)
+
+
+def send_invites(event: Event, request: dict) -> dict:
+    """
+    Have Gavel email login links to the event's judges: {"external_ids":
+    [attendee IDs]} or {"only": "unsent"}. Returns who was queued. Not logged;
+    each judge's invite status shows on the Judging Sync page.
+    """
+    result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/invites", request))
+    return _check(serializers.GavelInviteResultSerializer, result)
+
+
+def set_event_state(event: Event, state: dict) -> dict:
+    """
+    Open or close judging for the event, or archive it (see
+    GavelEventStateRequestSerializer). Returns Gavel's event summary.
+    """
+    result = _gavel_json(_gavel_request("POST", f"/api/events/{event.id}/state", state))
+    return _check(serializers.GavelEventSummarySerializer, result)
 
 
 def clear_event(event: Event, triggered_by: Attendee | None = None) -> dict:

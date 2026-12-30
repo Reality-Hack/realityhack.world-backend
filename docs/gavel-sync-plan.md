@@ -140,43 +140,61 @@ The `gavel` role alone grants Gavel features, and admin alone doesn't include it
 Goal: preview shows every team and judge, whether each one is already in Gavel, what will change, and why anything is skipped. Each team links to its admin page so organizers can fix it and preview again. This also covers P11 (seeing locked records).
 
 **Gavel**
-- [ ] Every sync response, dry run or real, includes the change made to each record, alongside the counts:
+- [x] Every sync response, dry run or real, includes the change made to each record, alongside the counts:
   ```json
   "changes": {
-    "projects": [{"external_id": "…", "name": "…", "action": "created|updated|reactivated|unchanged|deactivated|locked", "changed_fields": ["location"]}],
-    "judges":   [{"external_id": "…", "name": "…", "action": "…", "changed_fields": []}]
+    "projects": [
+      {"external_id": "…", "name": "…", "action": "updated",
+       "changes": {"location": {"from": "Table 3", "to": "Stata: 32-124, Table 7 (floor 1)"}}},
+      {"external_id": "…", "name": "…", "action": "deactivated", "missing": true}
+    ],
+    "judges": [{"external_id": "…", "name": "…", "action": "unchanged", "changes": {}}]
   }
   ```
-  `_upsert` already goes through every record, so it records an entry wherever it adds to a count. Entries for deactivated records include `name`, because those records aren't in the payload. Add these to the Pydantic `SyncResult`.
-- [ ] Tests: each `action` is produced correctly. `changed_fields` lists only the fields that differ.
+  - `action` is one of `created`, `updated`, `reactivated`, `unchanged`, `locked`, `deactivated`.
+  - `_upsert` already goes through every record, so it records an entry wherever it adds to a count. The diff is worked out before rollback or commit, so a dry run and a real sync return the same list.
+  - `changes` gives `{from, to}` per differing field, so the preview can show the old and new values.
+  - `reactivated` (inactive → active) still counts toward `updated`, so the counts don't change shape.
+  - `locked` entries list the fields sync would have changed (P11).
+  - `missing: true` marks records in Gavel that aren't in the payload. They're deactivated, or reported as locked if locked. Their `name` comes from the Gavel record.
+  - `unchanged` records are included so the preview can list every record.
+  - Judge entries carry only synced fields (`name`, `email`, `description`), never `secret`.
+  - Add these to the Pydantic `SyncResult` (`RecordChange`, `FieldChange`, `SyncChanges`).
+  - Missing records are only reported when `deactivate_missing` is on (as with the counts). Records that are already inactive and still missing aren't reported.
+- [x] Tests: each `action` is produced correctly. `changes` lists only the fields that differ, with the right `from`/`to`. Dry run and real sync return the same `changes`.
 
 **Backend**
-- [ ] Combine Gavel's `changes` with RH.world data into `records` in the sync response:
+- [x] Combine Gavel's `changes` with RH.world data into `records` in the sync response:
   - **Projects:** `project_id`, `project_name`, `team_id`, `team_name`, `location`. `status` is one of:
     - `new`: not in Gavel yet
-    - `changed`: in Gavel but out of date, with `changed_fields`
-    - `in_sync`
-    - `locked`: edited in Gavel and won't be updated
+    - `changed`: in Gavel but out of date, or reactivated, with `changes` (`{from, to}` per field)
+    - `synced`: in Gavel and up to date
+    - `locked`: edited in Gavel and won't be updated, with the `changes` sync would have made
     - `removed`: in Gavel but no longer sent, so it will be deactivated
     - `skipped`: with `skipped_reason` (no team, community hack, no table)
 
     Skipped projects come from `build_payload`. `skipped_projects` stays for one release so the frontend can switch over.
   - **Judges:** `attendee_id`, `name`, `email`, `sponsor_company`, and the same `status` values, without `skipped`.
   - For `removed` records, look up the project or attendee by `external_id` to get RH.world names and team IDs where they still exist.
-- [ ] Add `GavelSyncRecordSerializer` and add it to the schema.
-- [ ] Tests for each status, including a skipped project with no table and a removed project that was deleted in RH.world.
+- [x] Add `GavelProjectRecordSerializer` / `GavelJudgeRecordSerializer` (and Gavel's `GavelRecordChangeSerializer`) to the schema. `records` is optional: it's left out if Gavel doesn't report `changes`.
+- [x] Tests for each status, including a skipped project with no table and a removed project that was deleted in RH.world.
 
 **Frontend**
-- [ ] The preview shows two tables, Projects and Judges, with a status badge, a filter by status, and the counts summary above.
-- [ ] Project rows link to the team's admin page, `/admin/teams/:team_id`. Skipped rows show the reason, for example "no table assigned", so the fix is one click away.
-- [ ] Judge rows link to `/admin/rsvp/judges?search=<email>`. There's no per-judge detail page, but this is a small change:
+- [x] The preview shows two tables, Projects and Judges, with a status badge, a filter by status, and the counts summary above.
+- [x] Project rows link to the team's admin page, `/admin/teams/:team_id`. Skipped rows show the reason, for example "no table assigned", so the fix is one click away.
+- [x] Judge rows link to `/admin/rsvp/judges?search=<email>`. There's no per-judge detail page, but this is a small change:
   - `Table` (`src/components/Table.tsx`) keeps its search text in `useState('')`. Add an `initialSearch` prop to start it from.
   - `RSVPTable` reads `?search=` with `useSearchParams` and passes it through.
   - If that turns out to be more involved, judge rows get no link. Project rows still link to their teams.
-- [ ] Changed rows show `changed_fields`. Locked rows show "edited in Gavel, unlock there to resume syncing".
-- [ ] Run a dry run automatically when the page loads, and again after each sync or clear, so the tables always show the current state. That's safe once Phase 1 is done.
+- [x] Changed rows show each field's old → new value. Locked rows show the values sync would have set, and "edited in Gavel, unlock there to resume syncing".
+- [x] Run a dry run automatically when the page loads, and again after each sync or clear, so the tables always show the current state. That's safe once Phase 1 is done.
   - Dry runs aren't logged, so loading the page doesn't add history entries.
   - The **Preview** button becomes **Refresh**.
+
+Notes from implementing it:
+- A project skipped this time but still in Gavel appears once, as `removed` with its `skipped_reason`.
+- Records with IDs that aren't RH.world UUIDs (e.g. CSV imports) still appear, with Gavel's name and no links.
+- The regenerated types rename `ActionEnum` to `GavelSyncLogActionEnum`, since `action` now names two enums. Nothing else used it.
 
 ## Phase 5 — Guard against bulk deactivation (P7)
 
@@ -187,10 +205,10 @@ Rules:
 - **After judging starts**, sync never deactivates anything. Creates and updates still apply, so adding a late judge or fixing a table still works. Records that would have been deactivated are reported, and an organizer disables them by hand in Gavel's admin. Doing it there also locks them.
 
 **Gavel**
-- [ ] Add `Event.judging_started()`. It's true once any `Decision` exists for one of the event's judges. After Phase 7, it's also true once the event has been opened.
-- [ ] Add a setting `sync_max_deactivations`, a fixed count with a default of 5.
-- [ ] After judging starts, `_upsert` skips deactivation. Those records get `action: "deactivation_blocked"` in `changes` and add to a new `deactivation_blocked` count. The sync itself succeeds.
-- [ ] Before judging starts, if the sync would deactivate more than `sync_max_deactivations` records and they aren't all listed in the new `SyncRequest.allow_deactivate: {projects: list[str], judges: list[str]}`, roll back and return:
+- [x] Add `Event.judging_started()`. It's true once any `Decision` exists for one of the event's judges. After Phase 7, it's also true once the event has been opened.
+- [x] Add a setting `sync_max_deactivations`, a fixed count with a default of 5.
+- [x] After judging starts, `_upsert` skips deactivation. Those records get `action: "deactivation_blocked"` in `changes` and add to a new `deactivation_blocked` count. The sync itself succeeds.
+- [x] Before judging starts, if the sync would deactivate more than `sync_max_deactivations` records and they aren't all listed in the new `SyncRequest.allow_deactivate: {projects: list[str], judges: list[str]}`, roll back and return:
   ```json
   HTTP 409
   {
@@ -200,8 +218,8 @@ Rules:
   }
   ```
   A specific list is used instead of `force: true` so a change in data between preview and apply can't widen what gets deactivated.
-- [ ] Dry runs return the same `changes`, including blocked deactivations, plus `judging_started` in the event summary.
-- [ ] Tests:
+- [x] Dry runs return the same `changes`, including blocked deactivations, plus `judging_started` in the event summary.
+- [x] Tests:
   - under the limit, no approval is needed
   - over the limit, the sync gets a 409
   - an approved list lets the sync through
@@ -209,31 +227,39 @@ Rules:
   - after the first vote, nothing is deactivated, creates and updates still apply, and blocked records are reported
 
 **Backend**
-- [ ] Add `allow_deactivate` to `GavelSyncRequestSerializer` and pass it through.
-- [ ] Add a `deactivation_blocked` record status (in Gavel but no longer sent, and judging has started).
-- [ ] Log 409s in `GavelSyncLog` as an error with the details.
-- [ ] Add a `GAVEL_PUBLIC_URL` setting, the address of Gavel that browsers can reach, and return `gavel_admin_url` in the status response. `GAVEL_URL` is the address the backend uses, which may be `localhost`. The public URL isn't secret, but keep it on the backend so the frontend has no `VITE_GAVEL_*` variables.
+- [x] Add `allow_deactivate` to `GavelSyncRequestSerializer` and pass it through.
+- [x] Add a `deactivation_blocked` record status (in Gavel but no longer sent, and judging has started).
+- [x] Log 409s in `GavelSyncLog` as an error with the details.
+- [x] Add a `GAVEL_PUBLIC_URL` setting, the address of Gavel that browsers can reach, and return `gavel_admin_url` in the status response. `GAVEL_URL` is the address the backend uses, which may be `localhost`. The public URL isn't secret, but keep it on the backend so the frontend has no `VITE_GAVEL_*` variables.
 
 **Frontend**
-- [ ] Before judging starts: the preview marks `removed` rows. **Apply these changes** sends their IDs as `allow_deactivate`. On a 409, show a confirmation modal listing the records. Confirming retries with those IDs.
-- [ ] After judging starts: a banner says "Judging has started, so sync won't disable anything". `deactivation_blocked` rows say "disable in Gavel's admin if this should be removed", with a link to `gavel_admin_url`.
+- [x] Before judging starts: the preview marks `removed` rows. **Apply these changes** sends their IDs as `allow_deactivate`. On a 409, show a confirmation modal listing the records. Confirming retries with those IDs.
+- [x] After judging starts: a banner says "Judging has started, so sync won't disable anything". `deactivation_blocked` rows say "disable in Gavel's admin if this should be removed", with a link to `gavel_admin_url`.
+
+Notes from implementing it:
+- The limit counts projects and judges together. Records that are already inactive or locked don't count.
+- The 409 also returns `limit`. Approvals only matter over the limit, and dry runs are never refused.
+- Gavel's 409 already went through `_logged`, so it's stored as an error with Gavel's message (for example "Sync would deactivate 7 projects (limit 5)").
+- The frontend always sends the preview's `removed` IDs as `allow_deactivate`. The confirmation dialog only appears if Gavel reports more than that.
+- `manage.py sync_gavel --allow-deactivations` approves what a dry run reports. Without the flag, the 409 lists the records.
+- Gavel needs deploying first: the backend now requires `judging_started` and `deactivation_blocked` in Gavel's responses.
 
 ## Phase 6 — Invite tracking (P8)
 
 **Gavel**
-- [ ] Add columns to `Annotator` through `gavel/migrations.py`:
+- [x] Add columns to `Annotator` through `gavel/migrations.py`:
   - `invite_status`: `pending` / `queued` / `sent` / `failed`
   - `invite_sent_at`
   - `invite_error`
-- [ ] Change `send_emails` to take annotator IDs. It builds each email and records `sent`, or `failed` with the SMTP error, per judge.
-- [ ] Rename `invites_sent` to `invites_queued` in the sync response.
-- [ ] Dry runs list who would get an invite. Judge `changes` entries get `will_invite: true`.
-- [ ] When sync changes a judge's email, give them a new `secret` and set `invite_status` back to `pending`. The old link stops working, since it may have gone to the wrong address. The judges table shows them as unsent, so organizers can resend.
-- [ ] New endpoint `POST /api/events/<id>/invites`, with a Pydantic body `{external_ids: list[str]} | {only: "unsent"}`. It returns who was queued.
-- [ ] The event summary adds:
+- [x] Change `send_emails` to take annotator IDs. It builds each email and records `sent`, or `failed` with the SMTP error, per judge.
+- [x] Rename `invites_sent` to `invites_queued` in the sync response.
+- [x] Dry runs list who would get an invite. Judge `changes` entries get `will_invite: true`.
+- [x] When sync changes a judge's email, give them a new `secret` and set `invite_status` back to `pending`. The old link stops working, since it may have gone to the wrong address. The judges table shows them as unsent, so organizers can resend.
+- [x] New endpoint `POST /api/events/<id>/invites`, with a Pydantic body `{external_ids: list[str]} | {only: "unsent"}`. It returns who was queued.
+- [x] The event summary adds:
   - invite counts by status
   - `email_worker: {up, queued}`, where `up` comes from `celery.control.ping(timeout=1)` and `queued` from the length of the Redis `celery` list
-- [ ] Tests:
+- [x] Tests:
   - the task updates each judge's status
   - a failed send records the error
   - resend only queues the judges it should
@@ -241,36 +267,59 @@ Rules:
   - an email change gives the judge a new secret, the old link no longer logs in, and `invite_status` goes back to `pending`
 
 **Backend**
-- [ ] Add `invite_status` to judge `records` (Phase 4).
-- [ ] `POST /events/{id}/gavel-invites`, gated by the gavel role, passes through to Gavel's endpoint, with a serializer and schema.
-- [ ] Add `email_worker` to the summary serializer.
+- [x] Add `invite_status` to judge `records` (Phase 4).
+- [x] `POST /events/{id}/gavel-invites`, gated by the gavel role, passes through to Gavel's endpoint, with a serializer and schema.
+- [x] Add `email_worker` to the summary serializer.
 
 **Frontend**
-- [ ] The judges table shows each judge's invite status, with **Resend** on failed or pending judges and **Send to all unsent**.
-- [ ] A warning banner when `email_worker.up` is false and invites are queued.
+- [x] The judges table shows each judge's invite status, with **Resend** on failed or pending judges and **Send to all unsent**.
+- [x] A warning banner when `email_worker.up` is false and invites are queued.
+
+Notes from implementing it:
+- **An extra `unknown` status.** The migration gives existing judges `unknown`, since they may have been invited before tracking. "Send to unsent" (pending or failed) skips them, but they can be resent one at a time.
+- **The worker builds no emails.** The request builds them (links need the request's host or `server_name`) and passes `(annotator_id, to, subject, body)` to `send_emails`. That task still accepts the old 3-tuples, for the admin pages' plain emails. Results for a judge whose email changed after queueing are dropped.
+- **Judges are committed as `queued` before the task is queued,** so a fast worker's `sent` can't be overwritten. If the broker is down, they're marked `failed`.
+- **The judge's session is checked too.** Changing the secret alone wouldn't log out someone already using the old link, so login now stores the secret and the session must match it. Sessions from before this are still accepted.
+- **Judge `changes` entries include `invite` (status, sent_at, error),** which is where `records` gets `invite_status`.
+- **`email_worker` is only checked on `GET /api/events/<id>`** (the ping waits up to a second). Its `queued` counts send tasks, not emails, so the banner uses the judges' `queued` count.
+- **Not logged:** invites aren't stored in `GavelSyncLog`. Adding an action needs a migration, and each judge's status already shows on the page.
+- **The preview doesn't use `will_invite`:** the backend still forces `send_invites` off for dry runs. Direct API callers can use it.
+- **No resend for a judge whose email is changing.** Gavel still has the old address until the sync, so their row says to sync first.
 
 ## Phase 7 — Open and close judging per event, and archive (P9)
 
 Independent of Phases 4–6.
 
 **Gavel**
-- [ ] Add `Event.closed` and `Event.archived`. Archiving is always done by hand, never automatically when a new event is synced.
-- [ ] `requires_open`, `index` and `vote` check the judge's own event. Judges with no event keep using the global setting.
-- [ ] `login` refuses judges whose event is archived and shows a clear message.
-- [ ] Add per-event open, close and archive controls to the admin Events panel.
-- [ ] API: `POST /api/events/<id>/state` with a Pydantic body `{closed?, archived?}`. The event summary includes both flags.
-- [ ] Tests:
+- [x] Add `Event.closed` and `Event.archived`. Archiving is always done by hand, never automatically when a new event is synced.
+- [x] `requires_open`, `index` and `vote` check the judge's own event. Judges with no event keep using the global setting.
+- [x] `login` refuses judges whose event is archived and shows a clear message.
+- [x] Add per-event open, close and archive controls to the admin Events panel.
+- [x] API: `POST /api/events/<id>/state` with a Pydantic body `{closed?, archived?}`. The event summary includes both flags.
+- [x] Tests:
   - closing one event doesn't affect another
   - an archived event's links can't log in
   - judges with no event follow the global setting
 
 **Backend / Frontend**
-- [ ] Pass the endpoint through, gated by the gavel role (`@keycloak_roles([KeycloakRoles.GAVEL])`). Show the state on the sync page with Open, Close and Archive buttons.
+- [x] Pass the endpoint through, gated by the gavel role (`@keycloak_roles([KeycloakRoles.GAVEL])`). Show the state on the sync page with Open, Close and Archive buttons.
+
+Notes from implementing it:
+- **New events start closed,** so judges with early links can't vote until an organizer opens judging. The migration leaves existing events open, so nothing changes for them at deploy.
+- **The global "Closed" setting still closes every event.** Judges with no event follow it alone.
+- **Opening judging sets `opened_at`,** and `judging_started` is true once it's set (Phase 5's guard), even if judging is closed again later.
+- **Archiving also closes judging,** so unarchiving doesn't reopen it by surprise. An archived event can't be opened, synced or sent invites (409 `event_archived`) until it's unarchived.
+- **Archived links:** logging in with one shows `archived_message`. A judge already logged in sees it too.
+- **State changes aren't logged in `GavelSyncLog`,** for the same reason invites aren't: it would need a migration.
 
 ## Phase 8 — Smaller fixes (P10, P12)
 
-- [ ] **P10:** `/api/decisions.csv` accepts `?event=` and filters by the judge's `event_id`. The admin page's vote counts follow the admin's selected event.
-- [ ] **P12 (optional):** a one-time adopt endpoint matching judges by email and projects by name within an event, which fills in `external_id`. Return the matches for review before saving. Only build this if an existing CSV event needs to move to sync.
+- [x] **P10:** `/api/decisions.csv` accepts `?event=` and filters by the judge's `event_id`. The admin page's vote counts follow the admin's selected event.
+- [ ] **P12 (optional):** a one-time adopt endpoint matching judges by email and projects by name within an event, which fills in `external_id`. Return the matches for review before saving. Only build this if an existing CSV event needs to move to sync. *Not built: no event needs it yet.*
+
+Notes from implementing it:
+- Votes are scoped by the event of the judge who cast them. "Not in an event" shows votes from judges with no event.
+- The admin's Stats section links to the votes CSV for the event being viewed.
 
 ## Documentation — update the READMEs (P14)
 

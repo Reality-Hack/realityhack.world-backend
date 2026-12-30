@@ -48,6 +48,10 @@ from infrastructure.serializers import (ApplicationSerializer,
                                         GavelSyncLogSerializer,
                                         GavelSyncRequestSerializer,
                                         GavelSyncResultSerializer,
+                                        GavelInviteRequestSerializer,
+                                        GavelEventStateRequestSerializer,
+                                        GavelEventSummarySerializer,
+                                        GavelInviteResultSerializer,
                                         GavelSyncStatusSerializer,
                                         ApplicationDetailSerializer,
                                         ApplicationQuestionSerializer,
@@ -1581,7 +1585,9 @@ GAVEL_ERROR_RESPONSES = {
     responses={200: GavelSyncResultSerializer, **GAVEL_ERROR_RESPONSES},
     description=(
         "Push the event's projects and judges to Gavel. With dry_run, returns what "
-        "would change without changing anything. Returns Gavel's sync result."
+        "would change without changing anything. Returns Gavel's sync result. "
+        "A 409 with code deactivation_confirmation_required lists records the sync "
+        "would deactivate; approve them in allow_deactivate and retry."
     ),
 )
 @api_view(['GET', 'POST'])
@@ -1594,7 +1600,11 @@ def gavel_sync_view(request, event_id):
             summary = gavel_sync.get_event_summary(event)
         except gavel_sync.GavelSyncError as e:
             return _gavel_error(e)
-        return Response(GavelSyncStatusSerializer({"gavel": summary, "history": history}).data)
+        return Response(GavelSyncStatusSerializer({
+            "gavel": summary,
+            "gavel_admin_url": gavel_sync.gavel_admin_url(),
+            "history": history,
+        }).data)
 
     options = GavelSyncRequestSerializer(data=request.data)
     options.is_valid(raise_exception=True)
@@ -1602,6 +1612,50 @@ def gavel_sync_view(request, event_id):
         result = gavel_sync.sync_event(
             event, triggered_by=_requesting_attendee(request), **options.validated_data
         )
+    except gavel_sync.GavelSyncError as e:
+        return _gavel_error(e)
+    return Response(result)
+
+
+@extend_schema(
+    request=GavelInviteRequestSerializer,
+    responses={200: GavelInviteResultSerializer, **GAVEL_ERROR_RESPONSES},
+    description=(
+        "Have Gavel email login links to the event's active judges: specific ones by "
+        'attendee ID, or {"only": "unsent"} for every judge whose invite is pending or '
+        "failed. A 409 with code email_disabled means Gavel has email turned off."
+    ),
+)
+@api_view(['POST'])
+@keycloak_roles([KeycloakRoles.GAVEL])
+def gavel_invites_view(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    body = GavelInviteRequestSerializer(data=request.data)
+    body.is_valid(raise_exception=True)
+    try:
+        result = gavel_sync.send_invites(event, body.validated_data)
+    except gavel_sync.GavelSyncError as e:
+        return _gavel_error(e)
+    return Response(result)
+
+
+@extend_schema(
+    request=GavelEventStateRequestSerializer,
+    responses={200: GavelEventSummarySerializer, **GAVEL_ERROR_RESPONSES},
+    description=(
+        "Open or close judging for the event in Gavel, or archive it. New events start "
+        "closed. Archiving closes judging and stops the event's login links working. "
+        "A 409 with code event_archived means it has to be unarchived first."
+    ),
+)
+@api_view(['POST'])
+@keycloak_roles([KeycloakRoles.GAVEL])
+def gavel_state_view(request, event_id):
+    event = get_object_or_404(Event, pk=event_id)
+    body = GavelEventStateRequestSerializer(data=request.data)
+    body.is_valid(raise_exception=True)
+    try:
+        result = gavel_sync.set_event_state(event, body.validated_data)
     except gavel_sync.GavelSyncError as e:
         return _gavel_error(e)
     return Response(result)

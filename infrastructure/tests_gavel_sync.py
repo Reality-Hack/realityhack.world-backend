@@ -29,13 +29,22 @@ def gavel_summary(event):
         "external_id": str(event.id),
         "name": event.name,
         "last_synced": "2026-12-05T12:00:00Z",
+        "judging_started": False,
+        "closed": True,
+        "archived": False,
         "projects": totals,
         "judges": totals,
+        "invites": {"unknown": 0, "pending": 1, "queued": 0, "sent": 0, "failed": 0},
+        # Gavel only checks the worker for GET /api/events/<id>
+        "email_worker": None,
     }
 
 
 def sync_result(event, dry_run=False):
-    counts = {"created": 1, "updated": 0, "unchanged": 0, "deactivated": 0, "locked": 0}
+    counts = {
+        "created": 1, "updated": 0, "unchanged": 0, "deactivated": 0,
+        "deactivation_blocked": 0, "locked": 0,
+    }
     return {
         "dry_run": dry_run,
         "event": gavel_summary(event),
@@ -79,7 +88,9 @@ class GavelSyncTests(EventTestCase):
             first_name="Ada", last_name="Lovelace", email="ada@example.com"
         )
         self.make_rsvp(self.judge, models.ParticipationClass.JUDGE)
-        canceled = factories.AttendeeFactory()
+        self.canceled_judge = canceled = factories.AttendeeFactory(
+            first_name="Grace", last_name="Hopper", email="grace@example.com",
+        )
         self.make_rsvp(
             canceled, models.ParticipationClass.JUDGE, models.EventRsvp.Status.CANCELED
         )
@@ -277,7 +288,7 @@ class GavelSyncTests(EventTestCase):
         response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"gavel": None, "history": []})
+        self.assertEqual(response.json(), {"gavel": None, "gavel_admin_url": None, "history": []})
         self.assertEqual(request.call_args.args, ("GET", self.event_url))
 
     def test_sync_status_and_history_endpoints(self, request):
@@ -303,6 +314,7 @@ class GavelSyncTests(EventTestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["gavel"], gavel_summary(self.active_event))
+        self.assertIsNone(data["gavel_admin_url"])
         self.assertEqual(
             [(entry["action"], entry["status"]) for entry in data["history"]],
             [("clear", "error"), ("sync", "success")],
@@ -351,6 +363,141 @@ class GavelSyncTests(EventTestCase):
         response = self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
         self.assertEqual((response.status_code, response.json()["code"]), (409, "concurrent_sync"))
 
+    def test_allow_deactivate_is_passed_to_gavel(self, request):
+        request.return_value = gavel_response(sync_result(self.active_event))
+        allow = {"projects": [str(self.project.id)], "judges": []}
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync", {"allow_deactivate": allow},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sent_body(request)["allow_deactivate"], allow)
+
+        # left out when not given, so Gavel applies its own default
+        self.client.post(f"/events/{self.active_event.id}/gavel-sync", {}, format="json")
+        self.assertNotIn("allow_deactivate", self.sent_body(request))
+
+    def test_deactivation_confirmation_is_passed_through_and_logged(self, request):
+        gavel_body = {
+            "error": "Sync would deactivate 7 projects (limit 5)",
+            "code": "deactivation_confirmation_required",
+            "limit": 5,
+            "deactivations": {
+                "projects": [{"external_id": str(self.project.id), "name": "Rocket VR"}],
+                "judges": [],
+            },
+        }
+        request.return_value = gavel_response(gavel_body, status_code=409)
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync", {}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        data = response.json()
+        self.assertEqual(data["code"], "deactivation_confirmation_required")
+        self.assertEqual(data["deactivations"], gavel_body["deactivations"])
+        self.assertEqual(data["limit"], 5)
+        log = models.GavelSyncLog.objects.for_event(self.active_event).get()
+        self.assertEqual(log.status, models.GavelSyncLog.Status.ERROR)
+        self.assertIn("Sync would deactivate 7 projects (limit 5)", log.error)
+
+    @override_settings(GAVEL_PUBLIC_URL="https://judging.example.com/")
+    def test_status_includes_gavel_admin_url(self, request):
+        request.return_value = gavel_response(gavel_summary(self.active_event))
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+        self.assertEqual(response.json()["gavel_admin_url"], "https://judging.example.com/admin/")
+
+    def invite_result(self, queued=()):
+        return {
+            "queued": [
+                {"external_id": str(a.id), "name": a.first_name, "email": a.email} for a in queued
+            ],
+            "skipped": [],
+            "invite_error": None,
+            "event": gavel_summary(self.active_event),
+        }
+
+    def test_invites_are_passed_to_gavel(self, request):
+        request.return_value = gavel_response(self.invite_result([self.judge]))
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-invites",
+            {"external_ids": [str(self.judge.id)]}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), self.invite_result([self.judge]))
+        self.assertEqual(
+            request.call_args.args[1], f"{self.event_url}/invites",
+        )
+        self.assertEqual(self.sent_body(request), {"external_ids": [str(self.judge.id)]})
+
+        self.client.post(
+            f"/events/{self.active_event.id}/gavel-invites", {"only": "unsent"}, format="json",
+        )
+        self.assertEqual(self.sent_body(request), {"only": "unsent"})
+
+    def test_invite_request_needs_exactly_one_selector(self, request):
+        for body in [{}, {"only": "unsent", "external_ids": []}, {"only": "everyone"}]:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    f"/events/{self.active_event.id}/gavel-invites", body, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+        request.assert_not_called()
+
+    def test_email_disabled_is_passed_through(self, request):
+        request.return_value = gavel_response(
+            {"error": "Email is disabled in Gavel (disable_email)", "code": "email_disabled"},
+            status_code=409,
+        )
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-invites", {"only": "unsent"}, format="json",
+        )
+        self.assertEqual((response.status_code, response.json()["code"]), (409, "email_disabled"))
+
+    def test_status_includes_the_email_worker(self, request):
+        summary = dict(gavel_summary(self.active_event), email_worker={"up": False, "queued": 4})
+        request.return_value = gavel_response(summary)
+        response = self.client.get(f"/events/{self.active_event.id}/gavel-sync")
+        self.assertEqual(response.json()["gavel"]["email_worker"], {"up": False, "queued": 4})
+
+    def test_event_state_is_passed_to_gavel(self, request):
+        opened = dict(gavel_summary(self.active_event), closed=False, judging_started=True)
+        request.return_value = gavel_response(opened)
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-state", {"closed": False}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), opened)
+        self.assertEqual(request.call_args.args[1], f"{self.event_url}/state")
+        self.assertEqual(self.sent_body(request), {"closed": False})
+
+    def test_invalid_event_state_is_refused(self, request):
+        for body in [{}, {"archived": True, "closed": False}]:
+            with self.subTest(body=body):
+                response = self.client.post(
+                    f"/events/{self.active_event.id}/gavel-state", body, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+        request.assert_not_called()
+
+    def test_archived_event_is_passed_through(self, request):
+        request.return_value = gavel_response(
+            {"error": "Event RH is archived; unarchive it to open judging",
+             "code": "event_archived"},
+            status_code=409,
+        )
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-state", {"closed": False}, format="json",
+        )
+        self.assertEqual((response.status_code, response.json()["code"]), (409, "event_archived"))
+
     def test_other_gavel_errors_become_bad_gateway(self, request):
         # a rejected sync token is a server misconfiguration, not the caller's
         # auth failing, so it must not reach the frontend as a 401
@@ -387,13 +534,140 @@ class GavelSyncTests(EventTestCase):
         self.assertIn("unexpected response", response.json()["error"])
 
     def test_extra_gavel_fields_are_passed_through(self, request):
-        # lets Gavel add fields (e.g. per-record changes) before the backend
-        # serializers know about them
-        request.return_value = gavel_response(dict(sync_result(self.active_event), changes={"projects": []}))
+        # lets Gavel add fields before the backend serializers know about them
+        request.return_value = gavel_response(dict(sync_result(self.active_event), future={"a": 1}))
 
         result = gavel_sync.sync_event(self.active_event)
 
-        self.assertEqual(result["changes"], {"projects": []})
+        self.assertEqual(result["future"], {"a": 1})
+
+    def change(self, external_id, action, name="", changes=None, missing=False, invite=None):
+        return {
+            "external_id": str(external_id), "name": name, "action": action,
+            "changes": changes or {}, "missing": missing, "will_invite": False,
+            "invite": invite,
+        }
+
+    def test_records_combine_gavel_changes_with_rh_data(self, request):
+        deleted_project_id = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        location_change = {"location": {"from": "Table 3", "to": "Stata: 32-124, Table 7"}}
+        request.return_value = gavel_response(dict(sync_result(self.active_event), changes={
+            "projects": [
+                self.change(self.project.id, "updated", "Rocket VR", location_change),
+                # skipped this time, so Gavel deactivates it
+                self.change(self.no_table_project.id, "deactivated", "Floating", missing=True),
+                # deleted from RH.world, so only Gavel knows its name
+                self.change(deleted_project_id, "deactivated", "Gone VR", missing=True),
+                # imported into Gavel with an ID that isn't ours
+                self.change("csv-7", "locked", "Imported", missing=True),
+            ],
+            "judges": [
+                self.change(self.judge.id, "unchanged", "Ada Lovelace", invite={
+                    "status": "sent", "sent_at": "2026-12-28T10:00:00Z", "error": None,
+                }),
+                self.change(self.canceled_judge.id, "deactivated", "G. Hopper", missing=True,
+                            invite={"status": "failed", "sent_at": None, "error": "bounced"}),
+            ],
+        }))
+
+        records = gavel_sync.sync_event(self.active_event)["records"]
+
+        def project_record(**fields):
+            return {
+                "project_id": None, "name": None, "team_id": None, "team_name": None,
+                "location": None, "changes": {}, "missing": False, "skipped_reason": None,
+                **fields,
+            }
+
+        community_team = self.community_project.team
+        self.assertEqual(records["projects"], [
+            project_record(
+                external_id=str(self.project.id), project_id=str(self.project.id),
+                name="Rocket VR", team_id=str(self.team.id), team_name="Team Rocket",
+                location="Stata: 32-124, Table 7", status="changed", changes=location_change,
+            ),
+            project_record(
+                external_id=str(self.no_table_project.id),
+                project_id=str(self.no_table_project.id), name="Floating",
+                team_id=str(self.no_table_project.team.id), team_name="Tableless",
+                status="removed", missing=True, skipped_reason="no table assigned",
+            ),
+            project_record(
+                external_id=deleted_project_id, name="Gone VR", status="removed", missing=True,
+            ),
+            project_record(external_id="csv-7", name="Imported", status="locked", missing=True),
+            project_record(
+                external_id=str(self.community_project.id),
+                project_id=str(self.community_project.id), name="Community",
+                team_id=str(community_team.id), team_name="Open Lab",
+                location=gavel_sync.project_location(community_team.table),
+                status="skipped", skipped_reason="community hack",
+            ),
+        ])
+        self.assertEqual(records["judges"], [
+            {
+                "external_id": str(self.judge.id), "attendee_id": str(self.judge.id),
+                "name": "Ada Lovelace", "email": "ada@example.com", "sponsor_company": None,
+                "status": "synced", "changes": {}, "missing": False,
+                "invite_status": "sent", "invite_sent_at": "2026-12-28T10:00:00Z",
+                "invite_error": None,
+            },
+            {
+                "external_id": str(self.canceled_judge.id),
+                "attendee_id": str(self.canceled_judge.id), "name": "Grace Hopper",
+                "email": "grace@example.com", "sponsor_company": None,
+                "status": "removed", "changes": {}, "missing": True,
+                "invite_status": "failed", "invite_sent_at": None, "invite_error": "bounced",
+            },
+        ])
+        # the stored log has the records too, for the history
+        self.assertEqual(models.GavelSyncLog.objects.for_event(self.active_event).get().result["records"], records)
+
+    def test_record_statuses(self, request):
+        for action, status in [
+            ("created", "new"), ("updated", "changed"), ("reactivated", "changed"),
+            ("unchanged", "synced"), ("locked", "locked"), ("deactivated", "removed"),
+            ("deactivation_blocked", "deactivation_blocked"),
+        ]:
+            with self.subTest(action=action):
+                request.return_value = gavel_response(dict(
+                    sync_result(self.active_event),
+                    changes={"projects": [self.change(self.project.id, action)]},
+                ))
+                records = gavel_sync.sync_event(self.active_event, dry_run=True)["records"]
+                self.assertEqual(records["projects"][0]["status"], status)
+                self.assertEqual(records["judges"], [])
+
+    def test_no_records_without_gavel_changes(self, request):
+        # an older Gavel that doesn't report per-record changes
+        request.return_value = gavel_response(sync_result(self.active_event))
+
+        result = gavel_sync.sync_event(self.active_event)
+
+        self.assertNotIn("records", result)
+        self.assertEqual(len(result["skipped_projects"]), 2)
+
+    def test_unexpected_gavel_changes_are_rejected(self, request):
+        request.return_value = gavel_response(dict(
+            sync_result(self.active_event),
+            changes={"projects": [self.change(self.project.id, "exploded")]},
+        ))
+
+        with self.assertRaisesMessage(gavel_sync.GavelSyncError, "unexpected response"):
+            gavel_sync.sync_event(self.active_event)
+
+    def test_sync_endpoint_returns_records(self, request):
+        request.return_value = gavel_response(dict(
+            sync_result(self.active_event, dry_run=True),
+            changes={"projects": [], "judges": [self.change(self.judge.id, "created")]},
+        ))
+
+        response = self.client.post(
+            f"/events/{self.active_event.id}/gavel-sync", {"dry_run": True}, format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["records"]["judges"][0]["status"], "new")
 
     @override_settings(GAVEL_SYNC_TIMEOUT=30, GAVEL_STATUS_TIMEOUT=5)
     def test_status_uses_shorter_timeout(self, request):
@@ -418,6 +692,8 @@ class GavelSyncTests(EventTestCase):
             ("get", f"/events/{self.active_event.id}/gavel-sync"),
             ("post", f"/events/{self.active_event.id}/gavel-sync"),
             ("post", f"/events/{self.active_event.id}/gavel-clear"),
+            ("post", f"/events/{self.active_event.id}/gavel-invites"),
+            ("post", f"/events/{self.active_event.id}/gavel-state"),
         ]
         for method, url in endpoints:
             for role_set in refused:
@@ -434,6 +710,35 @@ class GavelSyncTests(EventTestCase):
                     endpoints[0][1], HTTP_X_TEST_ROLES=",".join(role_set),
                 )
                 self.assertEqual(response.status_code, 200)
+
+    def test_management_command_approves_previewed_deactivations(self, request):
+        preview = dict(sync_result(self.active_event, dry_run=True), changes={
+            "projects": [self.change(self.project.id, "deactivated", "Rocket VR", missing=True)],
+            "judges": [self.change(self.judge.id, "unchanged", "Ada Lovelace")],
+        })
+        request.side_effect = [gavel_response(preview), gavel_response(sync_result(self.active_event))]
+
+        call_command(
+            "sync_gavel", "--event", str(self.active_event.id), "--allow-deactivations",
+            stdout=MagicMock(), stderr=MagicMock(),
+        )
+
+        dry_run_body, sync_body = [c.kwargs["json"] for c in request.call_args_list]
+        self.assertTrue(dry_run_body["dry_run"])
+        self.assertFalse(sync_body["dry_run"])
+        self.assertEqual(
+            sync_body["allow_deactivate"], {"projects": [str(self.project.id)], "judges": []},
+        )
+
+    def test_management_command_lists_deactivations_needing_approval(self, request):
+        request.return_value = gavel_response({
+            "error": "Sync would deactivate 7 projects (limit 5)",
+            "code": "deactivation_confirmation_required",
+            "deactivations": {"projects": [{"external_id": "p-1", "name": "Rocket VR"}]},
+        }, status_code=409)
+
+        with self.assertRaisesMessage(CommandError, "projects: Rocket VR (p-1)"):
+            call_command("sync_gavel", "--event", str(self.active_event.id))
 
     def test_management_command(self, request):
         request.return_value = gavel_response({"error": "bad token"}, status_code=401)

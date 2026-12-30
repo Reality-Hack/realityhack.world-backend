@@ -164,6 +164,8 @@ urlpatterns = [
     path('events/<str:event_id>/activate', views.activate_event, name='activate_event'),
     path('events/<str:event_id>/gavel-sync', views.gavel_sync_view, name='gavel_sync'),
     path('events/<str:event_id>/gavel-clear', views.gavel_clear_view, name='gavel_clear'),
+    path('events/<str:event_id>/gavel-invites', views.gavel_invites_view, name='gavel_invites'),
+    path('events/<str:event_id>/gavel-state', views.gavel_state_view, name='gavel_state'),
     # path("lighthouse/", views.lighthouse, name="lighthouse"),
     # path(
     #     "lighthouse/<str:table_number>/",

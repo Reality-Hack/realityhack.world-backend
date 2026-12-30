@@ -1340,6 +1340,9 @@ class GavelRecordCountsSerializer(serializers.Serializer):
     updated = serializers.IntegerField()
     unchanged = serializers.IntegerField()
     deactivated = serializers.IntegerField()
+    deactivation_blocked = serializers.IntegerField(
+        help_text="No longer sent, but left active because judging has started",
+    )
     locked = serializers.IntegerField(help_text="Edited by hand in Gavel, so left alone by syncs")
 
 
@@ -1349,13 +1352,45 @@ class GavelRecordTotalsSerializer(serializers.Serializer):
     locked = serializers.IntegerField()
 
 
+class GavelInviteCountsSerializer(serializers.Serializer):
+    """Active judges in each invite state."""
+    unknown = serializers.IntegerField(
+        help_text="Judges from before invites were tracked; may or may not have been sent one",
+    )
+    pending = serializers.IntegerField()
+    queued = serializers.IntegerField()
+    sent = serializers.IntegerField()
+    failed = serializers.IntegerField()
+
+
+class GavelEmailWorkerSerializer(serializers.Serializer):
+    """Gavel's Celery worker that sends emails. Null values couldn't be checked."""
+    up = serializers.BooleanField(allow_null=True)
+    queued = serializers.IntegerField(
+        allow_null=True,
+        help_text="Send tasks waiting; each is a batch of one or more emails",
+    )
+
+
 class GavelEventSummarySerializer(serializers.Serializer):
     """What Gavel holds for an event."""
     external_id = serializers.CharField(help_text="The RH.world event ID")
     name = serializers.CharField()
     last_synced = serializers.DateTimeField(allow_null=True)
+    judging_started = serializers.BooleanField(
+        help_text="Judging has been opened or a judge has voted, so syncs no longer "
+        "deactivate anything",
+    )
+    closed = serializers.BooleanField(help_text="Judging is closed (new events start closed)")
+    archived = serializers.BooleanField(help_text="Login links no longer work")
     projects = GavelRecordTotalsSerializer()
     judges = GavelRecordTotalsSerializer()
+    invites = GavelInviteCountsSerializer()
+    email_worker = GavelEmailWorkerSerializer(
+        allow_null=True, required=False,
+        help_text="Only in the status response. Null if Gavel doesn't send email through "
+        "its worker (SendGrid, or email disabled)",
+    )
 
 
 class GavelSkippedProjectSerializer(serializers.Serializer):
@@ -1364,15 +1399,133 @@ class GavelSkippedProjectSerializer(serializers.Serializer):
     reason = serializers.CharField(help_text='e.g. "no table assigned", "no team", "community hack"')
 
 
+class GavelFieldChangeSerializer(serializers.Serializer):
+    """A field's value in Gavel ("from") and the value the sync sends ("to")."""
+    to = serializers.CharField(allow_blank=True)
+
+    def get_fields(self):
+        # "from" is a Python keyword, so it can't be declared as an attribute
+        fields = super().get_fields()
+        fields["from"] = serializers.CharField(allow_null=True, allow_blank=True)
+        return fields
+
+
+GAVEL_RECORD_ACTIONS = [
+    "created", "updated", "reactivated", "unchanged", "locked", "deactivated",
+    "deactivation_blocked",
+]
+
+
+GAVEL_INVITE_STATUSES = [
+    ("unknown", "From before invites were tracked"),
+    ("pending", "Not sent yet"),
+    ("queued", "Waiting for Gavel's email worker"),
+    ("sent", "Sent"),
+    ("failed", "Failed, see invite_error"),
+]
+
+
+GAVEL_INVITE_ONLY_CHOICES = [("unsent", "Every active judge whose invite is pending or failed")]
+
+
+class GavelInviteStateSerializer(serializers.Serializer):
+    status = serializers.ChoiceField(choices=GAVEL_INVITE_STATUSES)
+    sent_at = serializers.DateTimeField(allow_null=True)
+    error = serializers.CharField(allow_null=True)
+
+
+class GavelRecordChangeSerializer(serializers.Serializer):
+    """What a sync did, or would do, to one record in Gavel."""
+    external_id = serializers.CharField()
+    name = serializers.CharField(allow_blank=True)
+    action = serializers.ChoiceField(choices=GAVEL_RECORD_ACTIONS)
+    changes = serializers.DictField(
+        child=GavelFieldChangeSerializer(),
+        help_text="Fields that differ. For locked records, what the sync would have changed",
+    )
+    missing = serializers.BooleanField(help_text="In Gavel but not sent by RH.world")
+    will_invite = serializers.BooleanField(help_text="Judges only: will be sent an invite")
+    invite = GavelInviteStateSerializer(
+        allow_null=True, help_text="Judges only: their invite, as the sync leaves it",
+    )
+
+
+class GavelSyncChangesSerializer(serializers.Serializer):
+    projects = GavelRecordChangeSerializer(many=True, required=False)
+    judges = GavelRecordChangeSerializer(many=True, required=False)
+
+
+GAVEL_RECORD_STATUSES = [
+    ("new", "Not in Gavel yet"),
+    ("changed", "In Gavel but out of date, or coming back after being removed"),
+    ("synced", "In Gavel and up to date"),
+    ("locked", "Edited in Gavel, so syncs leave it alone"),
+    ("removed", "In Gavel but no longer sent, so it's deactivated"),
+    (
+        "deactivation_blocked",
+        "In Gavel but no longer sent, and left active because judging has started",
+    ),
+    ("skipped", "Not sent to Gavel, see skipped_reason"),
+]
+
+
+class GavelProjectRecordSerializer(serializers.Serializer):
+    external_id = serializers.CharField(help_text="The project ID sent to Gavel")
+    project_id = serializers.UUIDField(
+        allow_null=True, help_text="Null if the project no longer exists in RH.world",
+    )
+    name = serializers.CharField(allow_null=True)
+    team_id = serializers.UUIDField(allow_null=True)
+    team_name = serializers.CharField(allow_null=True)
+    location = serializers.CharField(allow_null=True)
+    status = serializers.ChoiceField(choices=GAVEL_RECORD_STATUSES)
+    changes = serializers.DictField(child=GavelFieldChangeSerializer())
+    missing = serializers.BooleanField(help_text="In Gavel but not sent this time")
+    skipped_reason = serializers.CharField(allow_null=True)
+
+
+class GavelJudgeRecordSerializer(serializers.Serializer):
+    external_id = serializers.CharField(help_text="The attendee ID sent to Gavel")
+    attendee_id = serializers.UUIDField(
+        allow_null=True, help_text="Null if the attendee no longer exists in RH.world",
+    )
+    name = serializers.CharField(allow_null=True)
+    email = serializers.CharField(allow_null=True)
+    sponsor_company = serializers.CharField(allow_null=True)
+    status = serializers.ChoiceField(
+        choices=[s for s in GAVEL_RECORD_STATUSES if s[0] != "skipped"],
+    )
+    changes = serializers.DictField(child=GavelFieldChangeSerializer())
+    missing = serializers.BooleanField(help_text="In Gavel but not sent this time")
+    invite_status = serializers.ChoiceField(choices=GAVEL_INVITE_STATUSES)
+    invite_sent_at = serializers.DateTimeField(allow_null=True)
+    invite_error = serializers.CharField(allow_null=True)
+
+
+class GavelSyncRecordsSerializer(serializers.Serializer):
+    projects = GavelProjectRecordSerializer(many=True)
+    judges = GavelJudgeRecordSerializer(many=True)
+
+
 class GavelSyncResultSerializer(serializers.Serializer):
     dry_run = serializers.BooleanField(help_text="True if nothing was saved")
     event = GavelEventSummarySerializer()
     projects = GavelRecordCountsSerializer(required=False)
     judges = GavelRecordCountsSerializer(required=False)
-    invites_sent = serializers.IntegerField(required=False)
+    changes = GavelSyncChangesSerializer(
+        required=False, help_text="From Gavel: what happened to each record",
+    )
+    invites_queued = serializers.IntegerField(
+        required=False, help_text="Invites handed to Gavel's email worker",
+    )
     invite_error = serializers.CharField(required=False)
     skipped_projects = GavelSkippedProjectSerializer(
         many=True, help_text="Added by RH.world: projects that weren't sent to Gavel, and why",
+    )
+    records = GavelSyncRecordsSerializer(
+        required=False,
+        help_text="Added by RH.world: every project and judge with its sync status. "
+        "Missing if Gavel doesn't report changes",
     )
 
 
@@ -1387,12 +1540,33 @@ class GavelClearResultSerializer(serializers.Serializer):
     deactivated = GavelKindCountsSerializer(help_text="Kept but disabled because they have votes")
 
 
+class GavelDeactivationSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField(allow_blank=True)
+
+
+class GavelDeactivationsSerializer(serializers.Serializer):
+    projects = GavelDeactivationSerializer(many=True, required=False)
+    judges = GavelDeactivationSerializer(many=True, required=False)
+
+
 class GavelErrorSerializer(serializers.Serializer):
     error = serializers.CharField()
     code = serializers.CharField(
-        required=False, help_text='From Gavel, e.g. "validation_error", "not_found"',
+        required=False,
+        help_text='From Gavel, e.g. "validation_error", "not_found", '
+        '"deactivation_confirmation_required"',
     )
     details = serializers.JSONField(required=False, help_text="From Gavel, e.g. per-field problems")
+    limit = serializers.IntegerField(
+        required=False,
+        help_text="With deactivation_confirmation_required: deactivations allowed without approval",
+    )
+    deactivations = GavelDeactivationsSerializer(
+        required=False,
+        help_text="With deactivation_confirmation_required: every record the sync would "
+        "deactivate. Approve them in allow_deactivate and retry",
+    )
 
 
 @extend_schema_field(PolymorphicProxySerializer(
@@ -1420,14 +1594,84 @@ class GavelSyncLogSerializer(serializers.ModelSerializer):
         return f"{attendee.first_name} {attendee.last_name}".strip() or attendee.email
 
 
+class GavelAllowDeactivateSerializer(serializers.Serializer):
+    projects = serializers.ListField(
+        child=serializers.CharField(max_length=64), default=list,
+        help_text="external_ids of projects approved for deactivation",
+    )
+    judges = serializers.ListField(
+        child=serializers.CharField(max_length=64), default=list,
+        help_text="external_ids of judges approved for deactivation",
+    )
+
+
 class GavelSyncRequestSerializer(serializers.Serializer):
     dry_run = serializers.BooleanField(default=False)
     send_invites = serializers.BooleanField(default=False)
+    allow_deactivate = GavelAllowDeactivateSerializer(
+        required=False,
+        help_text="Needed when a sync would deactivate more than Gavel's limit "
+        "(sync_max_deactivations): every record it deactivates must be listed",
+    )
+
+
+class GavelInviteRequestSerializer(serializers.Serializer):
+    """Either specific judges (attendee IDs), or {"only": "unsent"}."""
+    external_ids = serializers.ListField(
+        child=serializers.CharField(max_length=64), required=False,
+        help_text="Judges to email, even if they were already sent a link",
+    )
+    only = serializers.ChoiceField(choices=GAVEL_INVITE_ONLY_CHOICES, required=False)
+
+    def validate(self, attrs):
+        if ("external_ids" in attrs) == ("only" in attrs):
+            raise serializers.ValidationError('Give exactly one of "external_ids" or "only".')
+        return attrs
+
+
+class GavelInvitedJudgeSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    name = serializers.CharField()
+    email = serializers.CharField()
+
+
+class GavelSkippedInviteSerializer(serializers.Serializer):
+    external_id = serializers.CharField()
+    reason = serializers.CharField(help_text='e.g. "not found", "inactive"')
+
+
+class GavelInviteResultSerializer(serializers.Serializer):
+    queued = GavelInvitedJudgeSerializer(many=True)
+    skipped = GavelSkippedInviteSerializer(many=True)
+    invite_error = serializers.CharField(
+        allow_null=True, help_text="Set if the invites couldn't be queued",
+    )
+    event = GavelEventSummarySerializer()
+
+
+class GavelEventStateRequestSerializer(serializers.Serializer):
+    """
+    {"closed": false} opens judging and {"closed": true} closes it.
+    {"archived": true} archives the event: judging closes and login links stop
+    working. {"archived": false} unarchives it, leaving judging closed.
+    """
+    closed = serializers.BooleanField(required=False)
+    archived = serializers.BooleanField(required=False)
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError('Give "closed", "archived" or both.')
+        if attrs.get("archived") and attrs.get("closed") is False:
+            raise serializers.ValidationError("An archived event can't be open.")
+        return attrs
 
 
 class GavelSyncStatusSerializer(serializers.Serializer):
     gavel = GavelEventSummarySerializer(
         allow_null=True, help_text="Null if the event has never been synced to Gavel",
+    )
+    gavel_admin_url = serializers.CharField(
+        allow_null=True, help_text="Gavel's admin page, or null if GAVEL_PUBLIC_URL isn't set",
     )
     history = GavelSyncLogSerializer(many=True)
 
