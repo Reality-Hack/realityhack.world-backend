@@ -212,8 +212,8 @@ class DietaryRestrictions(models.TextChoices):
 class DietaryAllergies(models.TextChoices):
     NUT = '1', _('Nut allergy')
     SHELLFISH = '2', _('Shellfish allergy')
-    DAIRY = '3', _('Dairy allergy')
-    SOY = '4', _('Soy allergy')
+    SOY = '3', _('Soy allergy')
+    DAIRY = '4', _('Dairy allergy')
     OTHER = '5', _('Other')
 
 
