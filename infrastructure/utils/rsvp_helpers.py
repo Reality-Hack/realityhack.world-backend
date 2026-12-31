@@ -7,6 +7,7 @@ from infrastructure.models import (
     Attendee,
     Application,
     ConfigurableQuestion,
+    Event,
     EventRsvp,
     ParticipationClass,
     RsvpQuestionResponse,
@@ -113,6 +114,29 @@ def _create_attendee_from_validated_data(
     return attendee
 
 
+def _validate_rsvp_age(
+    event: Event,
+    rsvp_data: dict,
+    application: Application | None = None,
+) -> None:
+    """Require hackers to confirm they're 18+ when the event doesn't allow minors."""
+    if event.allow_under_18:
+        return
+    participation_class = (
+        application.participation_class if application
+        else rsvp_data.get("participation_class", ParticipationClass.PARTICIPANT)
+    )
+    if (
+        participation_class == ParticipationClass.PARTICIPANT
+        and rsvp_data.get("under_18_by_date") is not False
+    ):
+        raise ValidationError({
+            "under_18_by_date": [
+                f"You must confirm you will be 18 or older to attend {event.name}."
+            ]
+        })
+
+
 def create_event_rsvp_from_request(
     request: dict,
     attendee: Attendee,
@@ -126,6 +150,7 @@ def create_event_rsvp_from_request(
     if rsvp_create_serializer.is_valid():
         rsvp_data = dict(rsvp_create_serializer.validated_data)
         rsvp_data.pop("event", None)
+        _validate_rsvp_age(event, rsvp_data, application)
 
         # Extract ManyToMany fields - they must be set after model creation
         intended_event_tracks = rsvp_data.pop("intended_event_tracks", None)

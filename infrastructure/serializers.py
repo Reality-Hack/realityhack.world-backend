@@ -311,6 +311,7 @@ class PublicEventSerializer(serializers.ModelSerializer):
             'judging_start_date', 'judging_end_date',
             'rsvp_deadline', 'discord_url', 'special_tracks_url',
             'parent_consent_form_url', 'discounts_page_url',
+            'visa_support_form_url', 'allow_under_18',
             'require_table_for_registration', 'require_table_for_census',
             'max_team_tracks', 'max_team_technology_tracks', 'pencils_down',
         ]

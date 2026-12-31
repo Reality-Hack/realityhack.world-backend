@@ -57,6 +57,13 @@ class Event(models.Model):
     special_tracks_url = models.URLField(null=True, blank=True)
     parent_consent_form_url = models.URLField(max_length=500, null=True, blank=True)
     discounts_page_url = models.URLField(max_length=500, null=True, blank=True)
+    visa_support_form_url = models.URLField(max_length=500, null=True, blank=True)
+    allow_under_18 = models.BooleanField(
+        default=True,
+        help_text="When disabled, applications from people who will be 17 or "
+                  "younger are rejected and hackers must confirm they'll be "
+                  "18 or older to RSVP."
+    )
     require_table_for_registration = models.BooleanField(
         default=False,
         help_text="When enabled, a team must pick a table to be registered."

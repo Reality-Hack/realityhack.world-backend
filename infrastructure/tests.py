@@ -2992,8 +2992,103 @@ class EventApiTests(EventTestCase):
         self.assertEqual(data['discord_url'], 'https://discord.gg/example')
         for field in ('mentor_start_date', 'mentor_end_date', 'judging_start_date',
                       'judging_end_date', 'rsvp_deadline', 'special_tracks_url',
-                      'parent_consent_form_url', 'discounts_page_url'):
+                      'parent_consent_form_url', 'discounts_page_url',
+                      'visa_support_form_url', 'allow_under_18'):
             self.assertIn(field, data)
+
+
+class AllowUnder18Tests(EventTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        factories.GroupFactory()
+        self.application = factories.ApplicationFactory(
+            resume=factories.UploadedFileFactory(),
+            participation_class=models.ParticipationClass.PARTICIPANT,
+        )
+        patcher = patch('infrastructure.views.handle_keycloak_account_creation')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def set_allowed(self, allowed):
+        self.active_event.allow_under_18 = allowed
+        self.active_event.save()
+
+    def apply(self, age_group):
+        data = dict(serializers.ApplicationSerializer(self.application).data)
+        del data['id']
+        data['resume'] = factories.UploadedFileFactory().id
+        data['age_group'] = age_group
+        models.Application.objects.for_event(self.active_event).delete()
+        return self.client.post('/applications/', data, format='json')
+
+    def rsvp(self, **data):
+        return self.client.post('/rsvps/', {
+            'application': str(self.application.id),
+            'dietary_restrictions': [],
+            'dietary_allergies': [],
+            'us_visa_support_is_required': False,
+            'agree_to_media_release': True,
+            'agree_to_rules_code_of_conduct': True,
+            'emergency_contact_name': 'Grace Hopper',
+            'personal_phone_number': '+14072394137',
+            'emergency_contact_phone_number': '+14072394137',
+            'emergency_contact_email': 'grace@example.com',
+            'emergency_contact_relationship': 'Friend',
+            **data,
+        }, format='json')
+
+    def get_rsvps(self):
+        return models.EventRsvp.objects.for_event(self.active_event)
+
+    def test_minor_can_apply_when_allowed(self):
+        self.assertEqual(self.apply('A').status_code, 201)
+
+    def test_minor_cannot_apply_when_not_allowed(self):
+        self.set_allowed(False)
+        response = self.apply('A')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('age_group', response.json())
+
+    def test_other_age_groups_can_apply_when_not_allowed(self):
+        self.set_allowed(False)
+        for age_group in ('B', 'H'):
+            with self.subTest(age_group=age_group):
+                self.assertEqual(self.apply(age_group).status_code, 201)
+
+    def test_existing_minor_application_stays_editable(self):
+        self.application.age_group = 'A'
+        self.application.save()
+        self.set_allowed(False)
+        response = self.client.patch(
+            f'/applications/{self.application.id}/',
+            {'age_group': 'A', 'last_name': 'Edited'}, format='json',
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_minor_rsvp_saves_parental_consent_when_allowed(self):
+        response = self.rsvp(under_18_by_date=True, parental_consent_form_signed=True)
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(self.get_rsvps().get().parental_consent_form_signed)
+
+    def test_hacker_rsvp_requires_age_confirmation_when_not_allowed(self):
+        self.set_allowed(False)
+        attendee_count = models.Attendee.objects.count()
+        for data in ({}, {'under_18_by_date': None}, {'under_18_by_date': True}):
+            with self.subTest(data=data):
+                response = self.rsvp(**data)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('under_18_by_date', response.json())
+        self.assertFalse(self.get_rsvps().exists())
+        self.assertEqual(models.Attendee.objects.count(), attendee_count)
+
+        self.assertEqual(self.rsvp(under_18_by_date=False).status_code, 201)
+
+    def test_mentor_rsvp_needs_no_age_confirmation(self):
+        self.set_allowed(False)
+        self.application.participation_class = models.ParticipationClass.MENTOR
+        self.application.save()
+        self.assertEqual(self.rsvp(under_18_by_date=None).status_code, 201)
 
 
 class EventEmailTemplateTests(TestCase):
@@ -3025,6 +3120,16 @@ class EventEmailTemplateTests(TestCase):
         self.assertNotIn('join our Discord here', body)
         self.assertNotIn('special tracks', body)
         self.assertNotIn('Please submit your RSVP by', body)
+
+    @patch.dict(os.environ, {'FRONTEND_DOMAIN': 'http://localhost:3000'})
+    def test_hacker_rsvp_request_mentions_minors_only_when_allowed(self):
+        _, body = email.get_hacker_rsvp_request_template('Ada', 'abc', self.event)
+        self.assertIn('17 and under', body)
+
+        self.event.allow_under_18 = False
+        _, body = email.get_hacker_rsvp_request_template('Ada', 'abc', self.event)
+        self.assertNotIn('17 and under', body)
+        self.assertNotIn('guardian', body)
 
     @patch.dict(os.environ, {'FRONTEND_DOMAIN': 'http://localhost:3000'})
     def test_judge_rsvp_request_defaults_to_last_day(self):

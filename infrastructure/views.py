@@ -1057,6 +1057,17 @@ class ApplicationViewSet(EventScopedLoggingViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        # Only checked on create so organizers can still edit applications that
+        # were submitted before the setting was turned off.
+        if (
+            not event.allow_under_18
+            and request.data.get('age_group') == Application.AgeGroup.A
+        ):
+            return Response(
+                {'age_group': [f'You must be 18 or older to attend {event.name}.']},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
         dynamic_responses = extract_dynamic_responses(
             request.data,
             event,

@@ -46,7 +46,7 @@ class Command(BaseCommand):  # pragma: no cover
         "us_visa_support_address": None,
         "agree_to_media_release": True,
         "under_18_by_date": None,
-        "parential_consent_form_signed": None,
+        "parental_consent_form_signed": None,
         "agree_to_rules_code_of_conduct": True,
         "emergency_contact_name": "Shane Engelman",
         "emergency_contact_phone_number": "+1-415-335-5209",

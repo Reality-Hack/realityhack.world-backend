@@ -79,6 +79,10 @@ def get_hacker_rsvp_request_template(first_name, application_id, event):
         f"Please submit your RSVP by {format_event_date(event.rsvp_deadline, event.timezone)}"
         " to secure your spot or we will release your spot to someone on our waitlist."
     ) if event.rsvp_deadline else ""
+    under_18 = (
+        "In this RSVP form, if you are 17 and under when the event begins, you'll need a parent/guardian to sign a consent form if they have not already done so. Your parent/guardian will also need to be with you at all times throughout the event."
+        "\n\n"
+    ) if event.allow_under_18 else ""
     return f"RSVP to {event.name} and Secure Your Spot", (
         f"Hi there {first_name},"
         "\n\n"
@@ -88,8 +92,7 @@ def get_hacker_rsvp_request_template(first_name, application_id, event):
         "\n\n"
         f"{request_uri}"
         "\n\n"
-        "In this RSVP form, if you are 17 and under when the event begins, you'll need a parent/guardian to sign a consent form if they have not already done so. Your parent/guardian will also need to be with you at all times throughout the event."
-        "\n\n"
+        f"{under_18}"
         f"{special_tracks}"
         f"{_welcome_paragraph(event, rsvp_deadline)}"
         "\n\n"
